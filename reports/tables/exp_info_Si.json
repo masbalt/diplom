@@ -17,15 +17,18 @@
   "train_period": "2024-10-02..2025-09-30",
   "test_period": "2025-10-01..2026-09-30",
   "holdout_period": "2026-10-01..2026-11-11",
+  "holdout2_period": "2026-11-12..2026-12-10",
   "train_days": 254,
   "test_days": 254,
   "holdout_days": 29,
+  "holdout2_days": 21,
   "train_points": 22385,
   "test_points": 21217,
   "holdout_points": 2382,
+  "holdout2_points": 1308,
   "points_per_day_median": 83.0,
   "series_per_day_median": 5.0,
-  "gross_removed": 289,
+  "gross_removed": 294,
   "params": {
     "T_MIN_DAYS": 3,
     "T_MAX_DAYS": 180,
@@ -96,6 +99,14 @@
       "2026-10-01",
       "2026-11-11"
     ],
+    "HOLDOUT2_RANGE": [
+      "2026-11-12",
+      "2026-12-10"
+    ],
+    "FC_LONG_RANGE": [
+      "2016-01-01",
+      "2024-09-30"
+    ],
     "FC_AR_WINDOW": 120,
     "FC_GBM": {
       "max_depth": 3,
@@ -105,7 +116,9 @@
     },
     "FC_NN": {
       "width": 32,
-      "epochs": 300,
+      "max_epochs": 300,
+      "check": 10,
+      "val_days": 92,
       "lr": 0.003,
       "decay": 0.01,
       "seeds": 3
