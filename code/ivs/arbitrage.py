@@ -10,9 +10,15 @@
 Все условия записаны в единицах цены, поэтому допуск один — доля шага цены опциона.
 Нарушение меньше допуска арбитражем не считается: на нём нельзя заработать.
 
-Все условия линейны по c. Ближайшая безарбитражная поверхность ищется линейным
-программированием: минимизируется сумма |c - c0| / vega, то есть примерно сумма модулей
-поправок IV (как в Cohen, Reisinger, Wang, 2020). Вега берётся при волатильности серии на
+Все условия линейны по c. Ближайшая безарбитражная поверхность ищется одним из двух способов:
+
+    * ``lp`` — линейное программирование: минимизируется сумма |c - c0| / vega, то есть примерно
+      сумма модулей поправок IV (как в Cohen, Reisinger, Wang, 2020). Такая задача сдвигает в каждом
+      конфликте самый дешёвый узел целиком;
+    * ``qp`` — квадратичная задача: минимизируется сумма ((c - c0) / vega)^2 с теми же весами. При весах
+      1 / sd это наиболее вероятная поверхность гауссовской модели при линейных ограничениях (в
+      приближении независимых узлов): сдвиг делится между узлами обратно пропорционально квадрату веса.
+      Решается точно как задача наименьшего расстояния (Lawson, Hanson) через NNLS. Вега берётся при волатильности серии на
 деньгах: собственная вега узла с вырожденной волатильностью почти нулевая, и его сдвиг
 казался бы намного дороже, чем он есть. Узлам можно задать веса: чем увереннее
 метод в значении поверхности в узле, тем дороже его сдвигать. Без весов исправление может
@@ -25,7 +31,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import linprog
+from scipy.optimize import linprog, nnls
 from scipy.sparse import coo_matrix, eye, hstack, vstack
 from scipy.special import ndtr
 
@@ -113,10 +119,29 @@ def violations(grid: pd.DataFrame, iv: np.ndarray, tol: float) -> dict:
     }
 
 
-def repair(grid: pd.DataFrame, iv: np.ndarray, weight: np.ndarray | None = None) -> np.ndarray:
+def _ldp(G: np.ndarray, h: np.ndarray) -> np.ndarray | None:
+    """Задача наименьшего расстояния: min |y|^2 при G y >= h (Lawson, Hanson, гл. 23) через NNLS.
+    ``None``, если NNLS не нашёл допустимой точки."""
+    scale = np.abs(h[h > 0]).max() if (h > 0).any() else 1.0
+    E = np.vstack([G.T, h[None, :] / scale])
+    f = np.zeros(E.shape[0])
+    f[-1] = 1.0
+    try:
+        u, _ = nnls(E, f, maxiter=50 * E.shape[1])
+    except RuntimeError:
+        return None
+    r = E @ u - f
+    if abs(r[-1]) < 1e-12:
+        return None
+    return -r[:-1] / r[-1] * scale
+
+
+def repair(grid: pd.DataFrame, iv: np.ndarray, weight: np.ndarray | None = None, method: str = "lp") -> np.ndarray:
     """Ближайшая безарбитражная поверхность на сетке: IV в узлах после исправления.
 
-    ``weight`` — относительная цена сдвига узла (по умолчанию одинаковая для всех узлов).
+    ``weight`` — относительная цена сдвига узла (по умолчанию одинаковая для всех узлов);
+    ``method`` — ``lp`` (сумма модулей сдвигов) или ``qp`` (сумма квадратов, см. описание модуля).
+    Если квадратичная задача не решилась, используется ``lp``.
     """
     iv = np.asarray(iv, float)
     A, lb, _ = constraints(grid)
@@ -127,17 +152,28 @@ def repair(grid: pd.DataFrame, iv: np.ndarray, weight: np.ndarray | None = None)
         return iv.copy()
     _, vega = call_price(k, grid["atm"].to_numpy(), T)   # вега при волатильности серии на деньгах
     w = (1.0 if weight is None else np.asarray(weight, float)) / np.maximum(vega, VEGA_FLOOR * np.sqrt(T))
+    intrinsic = np.maximum(1.0 - np.exp(k), 0.0)
+    if method == "qp":
+        d = w / np.median(w) * np.ones(n)
+        G0 = np.vstack([A.toarray(), np.eye(n), -np.eye(n)])
+        h0 = np.concatenate([lb, intrinsic, -np.ones(n)])
+        y = _ldp(G0 / d[None, :], h0 - G0 @ c0)   # y = d (c - c0)
+        if y is not None:
+            return _to_iv(iv, k, T, c0, c0 + y / d)
     W = eye(n, format="csr").multiply(w[:, None]).tocsr()
     I = eye(n, format="csr")
     A_ub = vstack([hstack([-A, coo_matrix((A.shape[0], n))]), hstack([W, -I]), hstack([-W, -I])]).tocsr()
     b_ub = np.concatenate([-lb, W @ c0, -(W @ c0)])
-    intrinsic = np.maximum(1.0 - np.exp(k), 0.0)
     bounds = [(lo, 1.0) for lo in intrinsic] + [(0.0, None)] * n
     res = linprog(np.concatenate([np.zeros(n), np.ones(n)]), A_ub=A_ub, b_ub=b_ub, bounds=bounds,
                   method="highs")
     if res.status != 0:
         raise RuntimeError(f"arbitrage repair failed: {res.message}")
-    c = res.x[:n]
+    return _to_iv(iv, k, T, c0, res.x[:n])
+
+
+def _to_iv(iv: np.ndarray, k: np.ndarray, T: np.ndarray, c0: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """IV узлов после исправления: узлы, цена которых изменилась, обращаются из новой цены."""
     out = iv.copy()
     moved = np.abs(c - c0) > 1e-10
     if moved.any():

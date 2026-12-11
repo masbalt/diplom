@@ -155,6 +155,36 @@ class ArbitrageTest(unittest.TestCase):
 
     def test_arbitrage_free_surface_is_unchanged(self):
         np.testing.assert_array_equal(arbitrage.repair(self.grid, self.iv), self.iv)
+        np.testing.assert_array_equal(arbitrage.repair(self.grid, self.iv, method="qp"), self.iv)
+
+    def test_qp_removes_violations(self):
+        iv = self.iv.copy()
+        iv[self.grid["T"] == 0.22] *= 0.6
+        iv[self.grid.index[self.grid["T"] == 0.14][10]] -= 0.03
+        fixed = arbitrage.repair(self.grid, iv, method="qp")
+        v = arbitrage.violations(self.grid, fixed, tol=1e-6)
+        self.assertFalse(v["butterfly_any"] or v["calendar_any"])
+
+    def test_qp_and_lp_are_optimal_in_their_norms(self):
+        iv = self.iv.copy()
+        iv[self.grid["T"] == 0.22] *= 0.6
+        k, T = self.grid["k"].to_numpy(), self.grid["T"].to_numpy()
+        _, vega = arbitrage.call_price(k, self.grid["atm"].to_numpy(), T)
+        w = 1.0 / np.maximum(vega, arbitrage.VEGA_FLOOR * np.sqrt(T))
+        c0, _ = arbitrage.call_price(k, iv, T)
+        shift = {m: w * (arbitrage.call_price(k, arbitrage.repair(self.grid, iv, method=m), T)[0] - c0)
+                 for m in ("lp", "qp")}
+        # Квадратичная задача даёт меньшую сумму квадратов сдвигов, линейная — меньшую сумму модулей.
+        self.assertLess((shift["qp"] ** 2).sum(), (shift["lp"] ** 2).sum() * (1 - 1e-3))
+        self.assertLess(np.abs(shift["lp"]).sum(), np.abs(shift["qp"]).sum() * (1 - 1e-3))
+
+    def test_qp_weights_choose_which_series_moves(self):
+        iv = self.iv.copy()
+        far = (self.grid["T"] == 0.22).to_numpy()
+        iv[far] *= 0.6
+        w = np.where(far, 1.0, 100.0)
+        d = np.abs(arbitrage.repair(self.grid, iv, w, method="qp") - iv)
+        self.assertLess(d[~far].max(), 1e-3 * d[far].max())
 
 
 class GpTest(unittest.TestCase):

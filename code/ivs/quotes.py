@@ -92,7 +92,8 @@ def run(obs: pd.DataFrame, context: tuple, p: dict, models: dict, live_dir: Path
     if not parts:
         return None
     q = pd.concat(parts, ignore_index=True)
-    out = summary(q, p["QUOTES_MAX_SPREAD"]).assign(snapshots=len(parts), day=str(q["day"].max().date()),
+    out = summary(q, p["QUOTES_MAX_SPREAD"]).assign(snapshots=len(parts), days=int(q["day"].nunique()),
+                                                    first_day=str(q["day"].min().date()), day=str(q["day"].max().date()),
                                                     time=str(q["time"].max()))
     out.to_csv(tables_dir / f"exp_quotes_{asset}.csv", index=False)
     return out

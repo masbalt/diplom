@@ -14,6 +14,9 @@
   fc_nn     — небольшая нейросеть с теми же признаками и той же целью, что у бустинга;
   fc_carry  — перенос поправки: доля phi_h сглаженной разности между сделками дня t
               и расчётной кривой того же дня.
+  fc_ar_long, fc_gbm_long, fc_nn_long — те же три обучаемые модели, но обученные на длинной истории
+              расчётных кривых (с начала FC_LONG_RANGE до конца обучающего периода, доски board_long_*).
+              Обучение заканчивается в тот же день, что у годичных моделей; меняется только его начало.
 
 Динамическое начальное приближение (колонка ``dyn``) — это fc_carry при h = 1. Предлагаемый метод
 (ivs.gp) с ним вместо вчерашней кривой в координате k — вариант ``gp_dyn`` основного эксперимента.
@@ -40,9 +43,12 @@ from . import gp, pilot
 
 RULES = {"fc_k": "k", "fc_strike": "strike", "fc_x": "x"}
 MODELS = ["fc_ar", "fc_gbm", "fc_nn", "fc_carry"]
-METHODS = [*RULES, *MODELS]
+LONG = ["fc_ar_long", "fc_gbm_long", "fc_nn_long"]   # те же модели, обученные на длинной истории
+METHODS = [*RULES, *MODELS, *LONG]
 PAIRS = [("fc_strike", "fc_k"), ("fc_x", "fc_k"), ("fc_ar", "fc_k"), ("fc_gbm", "fc_k"), ("fc_nn", "fc_k"),
-         ("fc_carry", "fc_k"), ("fc_ar", "fc_x"), ("fc_gbm", "fc_x"), ("fc_nn", "fc_x"), ("fc_carry", "fc_x")]
+         ("fc_carry", "fc_k"), ("fc_ar", "fc_x"), ("fc_gbm", "fc_x"), ("fc_nn", "fc_x"), ("fc_carry", "fc_x"),
+         ("fc_ar_long", "fc_x"), ("fc_gbm_long", "fc_x"), ("fc_nn_long", "fc_x"),
+         ("fc_ar_long", "fc_ar"), ("fc_gbm_long", "fc_gbm"), ("fc_nn_long", "fc_nn")]
 KEEP = ["date", "expiry", "strike", "T", "k", "x", "sqrtT", "z", "iv", "today", "n_candles", "part"]
 X_GRID = np.linspace(-0.6, 0.6, 13)   # узлы по x для факторов общей поверхности дня
 SKEW_X = 0.3                          # наклон и кривизна серии считаются по точкам x = -0.3, 0, 0.3
@@ -348,18 +354,28 @@ def nn_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, params
     return pd.Series(np.mean(preds, axis=0), index=index), epochs
 
 
-def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict) -> tuple[pd.DataFrame, dict]:
-    """Оценивает модели на обучающих днях и добавляет прогнозы fc_ar, fc_gbm, fc_carry.
+def _ar_dev(smiles: dict, p: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    fac = factor_table(smiles, p)
+    return fac, fac - fac.rolling(p["FC_AR_WINDOW"], min_periods=p["FC_AR_WINDOW"] // 3).mean()
 
+
+def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict,
+              long: tuple[dict, dict] | None = None) -> tuple[pd.DataFrame, dict]:
+    """Оценивает модели на обучающих днях и добавляет прогнозы fc_ar, fc_gbm, fc_nn, fc_carry.
+
+    ``long`` — (кривые, календарь) длинной истории: тогда добавляются fc_ar_long, fc_gbm_long, fc_nn_long.
     В параметрах: ``phi`` — доля переноса поправки для каждого горизонта; ``phi_curve`` — её часть,
     которая объясняется сдвигом самой расчётной кривой биржи за h дней; ``ar_beta`` — коэффициенты
-    авторегрессии факторов; ``nn_epochs`` — выбранное число эпох нейросети.
+    авторегрессии факторов; ``nn_epochs`` — выбранное число эпох нейросети (``*_long`` — для длинной истории).
     """
     train_end = pd.Timestamp(p["TRAIN_RANGE"][1])
-    fac = factor_table(smiles, p)
-    dev = fac - fac.rolling(p["FC_AR_WINDOW"], min_periods=p["FC_AR_WINDOW"] // 3).mean()
+    fac, dev = _ar_dev(smiles, p)
     L = level_table(smiles, cal, p)
     models = {"phi": {}, "phi_curve": {}, "ar_beta": {}, "nn_epochs": {}}
+    if long is not None:
+        fac_l, dev_l = _ar_dev(long[0], p)
+        L_l = level_table(long[0], long[1], p)
+        models.update(ar_beta_long={}, nn_epochs_long={}, long_start=str(min(long[0]).date()))
     parts = []
     for h, r in fr.groupby("h"):
         r = r.copy()
@@ -376,6 +392,15 @@ def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict) -> tuple[pd.Da
         r["fc_nn"] = r["fc_x"] + nn.reindex(at).fillna(0.0).to_numpy()
         r["fc_carry"] = r["fc_x"] + phi * r["corr"]
         models["phi"][int(h)], models["ar_beta"][int(h)] = phi, [float(b) for b in beta]
+        if long is not None:
+            beta_l = ar_beta(dev_l, fac_l, h, train_end)
+            d_l = np.nan_to_num(dev_l.reindex(r["origin"]).to_numpy() * beta_l)
+            r["fc_ar_long"] = r["fc_x"] + (_basis(r["x"].to_numpy(), r["sqrtT"].to_numpy()) * d_l).sum(axis=1)
+            r["fc_gbm_long"] = r["fc_x"] + gbm_shift(L_l, long[1], h, train_end, p["FC_GBM"]).reindex(at).fillna(
+                0.0).to_numpy()
+            nn_l, models["nn_epochs_long"][int(h)] = nn_shift(L_l, long[1], h, train_end, p["FC_NN"])
+            r["fc_nn_long"] = r["fc_x"] + nn_l.reindex(at).fillna(0.0).to_numpy()
+            models["ar_beta_long"][int(h)] = [float(b) for b in beta_l]
         parts.append(r)
     return pd.concat(parts, ignore_index=True), models
 
@@ -384,7 +409,8 @@ def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict) -> tuple[pd.Da
 
 def rmse_table(fr: pd.DataFrame, n_boot: int) -> pd.DataFrame:
     """RMSE прогнозов на сделках дня d с интервалами бутстрепом по дням, по горизонтам."""
-    return pd.concat([pilot.rmse_with_ci(r, METHODS, n_boot).assign(h=h, n_points=len(r), days=r["date"].nunique())
+    methods = [m for m in METHODS if m in fr]
+    return pd.concat([pilot.rmse_with_ci(r, methods, n_boot).assign(h=h, n_points=len(r), days=r["date"].nunique())
                       for h, r in fr.groupby("h")], ignore_index=True)
 
 
@@ -392,6 +418,8 @@ def diff_table(fr: pd.DataFrame, n_boot: int) -> pd.DataFrame:
     rows = []
     for h, r in fr.groupby("h"):
         for a, b in PAIRS:
+            if a not in r or b not in r:
+                continue
             d, lo, hi = pilot.diff_with_ci(r, a, b, n_boot)
             rows.append({"h": h, "a": a, "b": b, "diff": d, "lo": lo, "hi": hi})
     return pd.DataFrame(rows)
@@ -406,22 +434,36 @@ def bucket_table(fr: pd.DataFrame, horizons: list[int]) -> pd.DataFrame:
         bucket = pd.cut(values, bins, labels=labels)
         for (h, b), g in fr[fr["h"].isin(horizons)].groupby(["h", bucket], observed=True):
             rows.append({"by": by, "h": h, "bucket": b, "n": len(g),
-                         **{m: float(100 * np.sqrt(((g[m] - g["iv"]) ** 2).mean())) for m in METHODS}})
+                         **{m: float(100 * np.sqrt(((g[m] - g["iv"]) ** 2).mean())) for m in METHODS if m in g}})
     return pd.DataFrame(rows)
 
 
 # --- полный расчёт и сохранение -----------------------------------------------------------
 
-def run(obs: pd.DataFrame, smiles: dict, prev: dict, cal: dict, p: dict, workers: int, guarded: dict | None = None):
+def long_history(data_dir, asset: str, board: pd.DataFrame, smiles: dict) -> tuple[dict, dict] | None:
+    """Кривые и календарь длинной истории: доски ``board_long_{asset}`` (FC_LONG_RANGE) вместе с основными.
+    ``None``, если длинной истории нет."""
+    path = data_dir / "processed" / f"board_long_{asset}.csv.gz"
+    if not path.exists():
+        return None
+    old = pd.read_csv(path, parse_dates=["date", "expiry"], low_memory=False)
+    old = old[old["date"] < board["date"].min()]
+    cols = ["date", "expiry", "F"]
+    return {**pilot.settle_smiles(old), **smiles}, calendar(pd.concat([old[cols], board[cols]], ignore_index=True))
+
+
+def run(obs: pd.DataFrame, smiles: dict, prev: dict, cal: dict, p: dict, workers: int, guarded: dict | None = None,
+        long: tuple[dict, dict] | None = None):
     """Оценивает модели на обучающем периоде и считает прогнозы на остальных днях.
 
     Возвращает (наблюдения с колонками ``hist_x``, ``dyn`` и ``dyn_g``, прогнозы по сделкам тестового
     и контрольного периодов, параметры моделей). ``resid`` в параметрах — ядро для разности
     «сделка − кривая того же дня», ``phi`` — доля переноса поправки для каждого горизонта.
     ``guarded`` — кривые по дням после ``guard_curves``; по ним считается ``dyn_g``.
+    ``long`` — кривые и календарь длинной истории (``long_history``) для моделей ``*_long``.
     """
     P = fit_resid(obs)
-    fr, models = fit_apply(frames(obs, smiles, cal, p["LAGS"], P, workers), smiles, cal, p)
+    fr, models = fit_apply(frames(obs, smiles, cal, p["LAGS"], P, workers), smiles, cal, p, long)
     models["resid"] = P
     out = add_prior(obs, smiles, prev, P, models["phi"][1])
     out = add_prior(out, guarded or smiles, prev, P, models["phi"][1], names=("hist_xg", "dyn_g"))
@@ -439,7 +481,7 @@ def save(fr: pd.DataFrame, models: dict, asset: str, p: dict, data_dir, tables_d
     if guard is not None:
         guard[0].to_csv(tables_dir / f"exp_guard_removed_{asset}.csv", index=False)
         guard[1].to_csv(tables_dir / f"exp_guard_{asset}.csv", index=False)
-    for part in ("test", "holdout"):
+    for part in ("test", "holdout", "holdout2"):
         r = fr[fr["part"] == part]
         if len(r):
             tag = asset if part == "test" else f"{part}_{asset}"

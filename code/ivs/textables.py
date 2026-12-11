@@ -25,10 +25,15 @@ ARB_NAMES = {"cb_quad": "Квадратичная улыбка", "cb_svi": "SVI 
              "gp": "Предлагаемый метод", "gp_dyn": "Предлагаемый метод, динамический вариант",
              "moex_today": "Кривая биржи дня $t$ (справочно)"}
 FORECAST = ["fc_k", "fc_strike", "fc_x", "fc_ar", "fc_gbm", "fc_nn", "fc_carry"]
+FORECAST_LONG = [("fc_ar", "fc_ar_long"), ("fc_gbm", "fc_gbm_long"), ("fc_nn", "fc_nn_long")]   # год и длинная история
 DYN_METHODS = ["hist", "dyn", "gp_af", "gp_dyn_af"]
 NEURAL_PAIRS = [("gp", "np"), ("gp_cb", "np_cb"), ("gp_dyn", "np_dyn")]
 HOLDOUT_METHODS = ["hist", "gp_af", "gp_dyn_af"]
 HOLDOUT_GUARD = "gp_dyn_g_af"   # динамический вариант с защитой: отдельный столбец по всем сделкам
+REPAIR_METHODS = ["gp", "gp_af", "gp_afq"]   # без исправления арбитража, линейная и квадратичная задачи
+# Второй контрольный период: лучший метод текущей доски, вчерашняя кривая, базовый и динамический методы,
+# динамический с защитой (линейное и квадратичное исправление); последний столбец — кривая биржи дня t.
+HOLDOUT2_METHODS = ["best_cb", "hist", "gp_af", "gp_dyn_af", "gp_dyn_g_af", "gp_dyn_g_afq"]
 QUOTE_NAMES = {"ssvi": "SSVI по сделкам дня $t$", "exchange": "Расчётная кривая биржи дня $t$",
                "gp_dyn": "Предлагаемый метод по сделкам дня $t$"}
 REGIMES = {"calm": "спокойные", "normal": "обычные", "turbulent": "бурные"}
@@ -90,6 +95,11 @@ def _rmse_numbers(out: dict, tables: Path, tag: str, prefix: str = "") -> None:
             out[f"{prefix}ci/{base}"] = f"[{signed(row.lo)};\\ {signed(row.hi)}]"
             out[f"{prefix}diff3/{base}"] = signed(row.diff, 3)   # три знака: для разностей в тысячных долях п.п.
             out[f"{prefix}ci3/{base}"] = f"[{signed(row.lo, 3)};\\ {signed(row.hi, 3)}]"
+    # Число сценариев (из двенадцати), где a лучше b; лучше значимо (интервал ниже нуля); хуже значимо.
+    for (a, b), g in diff.groupby(["a", "b"]):
+        out[f"{prefix}nbetter/{a}/{b}"] = str(int((g["diff"] < 0).sum()))
+        out[f"{prefix}nsig/{a}/{b}"] = str(int((g["hi"] < 0).sum()))
+        out[f"{prefix}nworse/{a}/{b}"] = str(int((g["lo"] > 0).sum()))
 
 
 def _forecast_numbers(out: dict, tables: Path, tag: str, prefix: str = "") -> None:
@@ -104,7 +114,7 @@ def _forecast_numbers(out: dict, tables: Path, tag: str, prefix: str = "") -> No
 def numbers(tables: Path, asset: str) -> dict[str, str]:
     out: dict[str, str] = {}
     info = json.loads((tables / f"exp_info_{asset}.json").read_text())
-    for part in ("train", "test", "holdout"):
+    for part in ("train", "test", "holdout", "holdout2"):
         if f"{part}_days" in info:
             out[f"info/{part}_days"] = str(info[f"{part}_days"])
             out[f"info/{part}_points"] = _num(info[f"{part}_points"], 0)
@@ -138,6 +148,16 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
                 out[f"fcb/{row['by']}/{row['h']}/{meth}/{ascii_key(row['bucket'])}"] = _num(row[meth])
     if (tables / f"exp_forecast_holdout_{asset}.csv").exists():
         _forecast_numbers(out, tables, f"holdout_{asset}", "H/")
+    if (tables / f"exp_rmse_holdout2_{asset}.csv").exists():
+        _rmse_numbers(out, tables, f"holdout2_{asset}", "H2/")
+        worst = json.loads((tables / f"exp_holdout2_outlier_{asset}.json").read_text())
+        for name in ("date", "expiry"):
+            y, m, d = worst[name].split("-")
+            out[f"h2outlier/{name}"] = f"{d}.{m}.{y}"
+        out["h2outlier/trades"] = str(worst["trades"])
+        out["h2outlier/err"], out["h2outlier/share"] = _num(worst["hist_err_vp"], 1), _num(100 * worst["share_sse"], 0)
+    if (tables / f"exp_forecast_holdout2_{asset}.csv").exists():
+        _forecast_numbers(out, tables, f"holdout2_{asset}", "H2/")
     guard = tables / f"exp_guard_{asset}.csv"
     if guard.exists():
         for row in pd.read_csv(guard).itertuples():
@@ -149,6 +169,11 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
     if quotes.exists():
         q = pd.read_csv(quotes)
         out["quotes/day"], out["quotes/time"] = q["day"].iloc[0], q["time"].iloc[0][11:16]
+        if {"snapshots", "days", "first_day"} <= set(q.columns):
+            out["quotes/snapshots"], out["quotes/days"] = str(q["snapshots"].iloc[0]), str(q["days"].iloc[0])
+            for name in ("first_day", "day"):
+                y, m, d = str(q[name].iloc[0]).split("-")
+                out[f"quotes/{name}_ru"] = f"{d}.{m}.{y}"
         for row in q.itertuples():
             out[f"quotes/{row.subset}/n"], out[f"quotes/{row.subset}/series"] = str(row.n), str(row.series)
             out[f"quotes/{row.subset}/spread"] = _num(row.spread_median_vp, 1)
@@ -191,6 +216,14 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
                 out[f"param/{variant}/{name}"] = _num(v)
             elif name not in ("nll", "indep"):
                 out[f"param/{variant}/{name}"] = _num(100 * v)   # масштабы в п.п. IV
+    train = tables / f"arb_repair_train_{asset}.csv"
+    if train.exists():   # выбор способа исправления арбитража на обучающем периоде (scripts/arb_repair_study.py)
+        t = pd.read_csv(train)
+        for scheme, m, r in _schemes(t):
+            for col in [c for c in t.columns if c.startswith(("cost_", "rmse_"))]:
+                out[f"arbtrain/{col}/{key(scheme, m)}"] = signed(r[col].iloc[0], 3) if col.startswith("cost_") \
+                    else _num(r[col].iloc[0], 3)
+        out["arbtrain/days"] = str(int(t["days"].max()))
     fc_path = tables / f"exp_forecast_params_{asset}.json"
     if fc_path.exists():
         fc = json.loads(fc_path.read_text())
@@ -199,6 +232,11 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
             out[f"phicurve/{h}"] = _num(100 * fc["phi_curve"][h], 0)   # в процентах расхождения
         for h, epochs in fc.get("nn_epochs", {}).items():
             out[f"nnepochs/{h}"] = str(epochs)
+        for h, epochs in fc.get("nn_epochs_long", {}).items():
+            out[f"nnepochs_long/{h}"] = str(epochs)
+        if "long_start" in fc:
+            y, m, d = fc["long_start"].split("-")
+            out["fclong/start"] = f"{d}.{m}.{y}"
     return out
 
 
@@ -284,6 +322,22 @@ def tab_forecast(tables: Path, tag: str) -> list[str]:
     return lines
 
 
+def tab_forecast_long(tables: Path, tag: str, horizons=(1, 2, 3, 5, 10, 20)) -> list[str]:
+    """Горизонт | перенос в x | пары «год / длинная история» трёх обучаемых моделей; жирным — лучший в строке.
+    Последние три столбца — разность RMSE модели на длинной истории и переноса в x с интервалом."""
+    t = pd.read_csv(tables / f"exp_forecast_{tag}.csv")
+    d = pd.read_csv(tables / f"exp_forecast_diff_{tag}.csv")
+    lines = []
+    for h in horizons:
+        v = t[t["h"] == h].set_index("method")["rmse"]
+        if v.empty:
+            continue
+        vals = _best_bold([v["fc_x"], *[v[k] for pair in FORECAST_LONG for k in pair]])
+        diffs = [_ci(d[(d["h"] == h) & (d["a"] == long) & (d["b"] == "fc_x")].iloc[0]) for _, long in FORECAST_LONG]
+        lines.append(_row([str(h), *vals, *diffs]))
+    return lines
+
+
 def _scheme_rows(tables: Path, tag: str, cells) -> list[str]:
     """Строки по сценариям скрытия; ``cells(v, scheme, m)`` — ячейки после названия сценария и числа видимых."""
     t = pd.read_csv(tables / f"exp_rmse_{tag}.csv")
@@ -325,6 +379,44 @@ def tab_holdout(tables: Path, asset: str) -> list[str]:
         return [*full, *cut[1:], _num(v["moex_today"])]
 
     return _scheme_rows(tables, f"holdout_{asset}", cells)
+
+
+def tab_repair(tables: Path, asset: str) -> list[str]:
+    """Цена исправления арбитража: RMSE без исправления, после линейной и квадратичной задач и разности
+    с вариантом без исправления (три знака, 95 % интервал)."""
+    d = pd.read_csv(tables / f"exp_diff_{asset}.csv")
+
+    def cells(v, scheme, m):
+        r = _pick(d, scheme, m)
+        diffs = [_ci(r[(r["a"] == a) & (r["b"] == "gp")].iloc[0], 3) for a in REPAIR_METHODS[1:]]
+        return [*_best_bold([v[k] for k in REPAIR_METHODS], 3), *diffs]
+
+    return _scheme_rows(tables, asset, cells)
+
+
+def tab_repair_train(tables: Path, assets: list[str]) -> list[str]:
+    """Цена исправления арбитража на обучающем периоде (п.п.): линейная и квадратичная задачи по активам;
+    жирным — меньшая цена в паре."""
+    t = {a: pd.read_csv(tables / f"arb_repair_train_{a}.csv") for a in assets}
+    lines, last = [], None
+    for scheme, m in SCHEMES:
+        if last is not None and scheme != last:
+            lines.append("\\midrule")
+        last = scheme
+        cells = [scheme_label(scheme, m)]
+        for a in assets:
+            r = _pick(t[a], scheme, m).iloc[0]
+            vals = [r["cost_lp"], r["cost_qp"]]
+            best = min(round(v, 3) for v in vals)
+            cells += [f"\\textbf{{{signed(v, 3)}}}" if round(v, 3) == best else signed(v, 3) for v in vals]
+        lines.append(_row(cells))
+    return lines
+
+
+def tab_holdout2(tables: Path, asset: str) -> list[str]:
+    """Второй контрольный период по всем сделкам; жирным — лучший метод в строке без кривой биржи дня t."""
+    return _scheme_rows(tables, f"holdout2_{asset}",
+                        lambda v, scheme, m: [*_best_bold([v[k] for k in HOLDOUT2_METHODS]), _num(v["moex_today"])])
 
 
 def tab_quotes(tables: Path, asset: str) -> list[str]:
@@ -401,9 +493,21 @@ def write(tables: Path, out: Path, asset: str, extra_assets: list[str]) -> None:
             files["arbitrage"] = tab_arbitrage(tables, a)
         if (tables / f"exp_forecast_{a}.csv").exists():
             files.update(forecast=tab_forecast(tables, a), dyn=tab_dyn(tables, a), neural=tab_neural(tables, a))
+        if "gp_afq" in set(pd.read_csv(tables / f"exp_rmse_{a}.csv", usecols=["method"])["method"]):
+            files["repair"] = tab_repair(tables, a)
         if (tables / f"exp_rmse_holdout_{a}.csv").exists():
             files.update(holdout=tab_holdout(tables, a), forecast_holdout=tab_forecast(tables, f"holdout_{a}"))
+        if (tables / f"exp_rmse_holdout2_{a}.csv").exists():
+            files.update(holdout2=tab_holdout2(tables, a), forecast_holdout2=tab_forecast(tables, f"holdout2_{a}"))
+        forecast_tags = {"": a, "_holdout": f"holdout_{a}", "_holdout2": f"holdout2_{a}"}
+        for suffix, tag in forecast_tags.items():
+            path = tables / f"exp_forecast_{tag}.csv"
+            if path.exists() and "fc_ar_long" in set(pd.read_csv(path, usecols=["method"])["method"]):
+                files[f"forecast_long{suffix}"] = tab_forecast_long(tables, tag)
         if (tables / f"exp_quotes_{a}.csv").exists():
             files["quotes"] = tab_quotes(tables, a)
         for name, rows in files.items():
             (out / f"exp_tab_{name}_{a}.tex").write_text("\n".join(rows) + "\n")
+    trained = [a for a in assets if (tables / f"arb_repair_train_{a}.csv").exists()]
+    if trained:
+        (out / "exp_tab_repair_train.tex").write_text("\n".join(tab_repair_train(tables, trained)) + "\n")

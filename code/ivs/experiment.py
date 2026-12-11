@@ -12,10 +12,14 @@
   * динамический вариант метода (``gp_dyn``, ``gp_dyn_af``): начальное приближение — прогноз
     на один день из ivs.forecast вместо вчерашней кривой в координате k;
   * динамический вариант с защитой от грубой ошибки расчётной кривой (``gp_dyn_g``, ``gp_dyn_g_af``);
+  * исправление арбитража квадратичной задачей (``*_afq``, ivs.arbitrage, ``method="qp"``) рядом с
+    линейной (``*_af``): выбрано по обучающему периоду до расчёта на втором контрольном;
   * нейросетевой метод сравнения (ivs.neural) с теми же начальными приближениями;
   * контрольный период HOLDOUT_RANGE: дни после тестового периода, по которым не принималось
     ни одного решения. Качество на них считается теми же функциями и пишется в таблицы
-    ``exp_*_holdout_*``.
+    ``exp_*_holdout_*``;
+  * второй контрольный период HOLDOUT2_RANGE (таблицы ``exp_*_holdout2_*``): дни после первого,
+    скачанные, когда были зафиксированы решения, принятые после расчёта на первом.
 
 Случайные маски совпадают с пилотом (тот же генератор и порядок), поэтому числа старых
 методов воспроизводятся один в один.
@@ -51,11 +55,13 @@ VARIANTS = {
 NEURAL = {"np": "hist", "np_cb": None, "np_dyn": "dyn"}
 # Начальные приближения из ivs.forecast как самостоятельные методы, динамический вариант с исправлением
 # арбитража и он же с защитой от грубой ошибки расчётной кривой (``*_g``, forecast.guard_curves).
-EXTRA_METHODS = ["hist_x", "dyn", "gp_dyn_af", *NEURAL, "dyn_g", "gp_dyn_g", "gp_dyn_g_af"]
+EXTRA_METHODS = ["hist_x", "dyn", "gp_dyn_af", *NEURAL, "dyn_g", "gp_dyn_g", "gp_dyn_g_af",
+                 "gp_afq", "gp_dyn_afq", "gp_dyn_g_afq"]
 BREAKDOWN_METHODS = [*BASE_METHODS, "gp_dyn_af"]
 ARB_METHODS = ["cb_quad", "cb_svi", "cb_ssvi", "hist", "hist_cb", "gp", "gp_dyn", "moex_today"]
 ARB_WEIGHTED = ["gp", "gp_dyn"]   # методы с оценкой неопределённости: исправление арбитража с весами
-PARTS = ["test", "holdout"]       # части, на которых считается качество: тестовый и контрольный периоды
+REPAIRS = {"af": "lp", "afq": "qp"}   # суффикс варианта -> способ исправления арбитража (ivs.arbitrage)
+PARTS = ["test", "holdout", "holdout2"]   # части, на которых считается качество: тест и два контрольных периода
 KEEP = ["date", "expiry", "strike", "T", "k", "x", "z", "iv", "n_candles"]
 SD_FLOOR = 1e-4   # нижняя граница неопределённости метода в узле сетки, доли IV
 
@@ -70,13 +76,15 @@ def load(data_dir: Path, asset: str) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def observations(board: pd.DataFrame, sync: pd.DataFrame, p: dict) -> pd.DataFrame:
-    """Наблюдения за TRAIN_RANGE, TEST_RANGE и HOLDOUT_RANGE с колонкой ``part`` (train / test / holdout)."""
-    lo, hi = pd.Timestamp(p["TRAIN_RANGE"][0]), pd.Timestamp(p["HOLDOUT_RANGE"][1])
+    """Наблюдения за TRAIN_RANGE, TEST_RANGE, HOLDOUT_RANGE и HOLDOUT2_RANGE с колонкой ``part``
+    (train / test / holdout / holdout2)."""
+    lo, hi = pd.Timestamp(p["TRAIN_RANGE"][0]), pd.Timestamp(p["HOLDOUT2_RANGE"][1])
     sync = sync[(sync["date"] >= lo) & (sync["date"] <= hi)]
     obs = pilot.build_observations(board, sync, p, lags=tuple(h for h in p["LAGS"] if h != 1))
     obs["hist_lag1"] = obs["hist"]
-    obs["part"] = np.select([obs["date"] >= pd.Timestamp(p["HOLDOUT_RANGE"][0]),
-                             obs["date"] >= pd.Timestamp(p["TEST_RANGE"][0])], ["holdout", "test"], "train")
+    obs["part"] = np.select([obs["date"] >= pd.Timestamp(p["HOLDOUT2_RANGE"][0]),
+                             obs["date"] >= pd.Timestamp(p["HOLDOUT_RANGE"][0]),
+                             obs["date"] >= pd.Timestamp(p["TEST_RANGE"][0])], ["holdout2", "holdout", "test"], "train")
     obs = obs[(obs["part"] != "train") | (obs["date"] <= pd.Timestamp(p["TRAIN_RANGE"][1]))]
     return obs.reset_index(drop=True)
 
@@ -142,13 +150,22 @@ def gp_weight(vis: pd.DataFrame, grid: pd.DataFrame, P: dict) -> np.ndarray:
     return 1.0 / np.maximum(gp.predict(vis, grid, P, return_sd=True)[1], SD_FLOOR)
 
 
-def repaired(method, vis: pd.DataFrame, hid: pd.DataFrame, grid: pd.DataFrame, p: dict, weight=None):
+def repaired(method, vis: pd.DataFrame, hid: pd.DataFrame, grid: pd.DataFrame, p: dict, weight=None,
+             how: str = "lp"):
     """Прогноз метода в ``hid`` до и после исправления арбитража на сетке, IV в узлах и поправка."""
     iv = np.clip(method(vis, grid), p["ARB_IV_MIN"], p["ARB_IV_MAX"])
-    d = arbitrage.repair(grid, iv, weight) - iv
+    d = arbitrage.repair(grid, iv, weight, how) - iv
     pred = method(vis, hid) if hid is not None else None
     after = pred + arbitrage.shift_points(grid, d, hid) if hid is not None else None
     return pred, after, iv, d
+
+
+def repaired_all(method, vis: pd.DataFrame, hid: pd.DataFrame, grid: pd.DataFrame, p: dict, weight,
+                 pred: np.ndarray) -> dict:
+    """Прогноз ``pred`` в ``hid`` после исправления арбитража каждым способом из REPAIRS."""
+    iv = np.clip(method(vis, grid), p["ARB_IV_MIN"], p["ARB_IV_MAX"])
+    return {sfx: pred + arbitrage.shift_points(grid, arbitrage.repair(grid, iv, weight, how) - iv, hid)
+            for sfx, how in REPAIRS.items()}
 
 
 # --- схемы скрытия и методы -----------------------------------------------------
@@ -215,9 +232,13 @@ def run_day(job: tuple, p: dict, models: dict) -> list[pd.DataFrame]:
         for name, f in methods.items():
             res[name] = f(vis, hid)
         for name in ARB_WEIGHTED:
-            res[f"{name}_af"] = repaired(methods[name], vis, hid, grid, p, gp_weight(vis, grid, models[name]))[1]
-        res["gp_dyn_g_af"] = res["gp_dyn_af"] if grid_g is None else repaired(
-            methods["gp_dyn_g"], vis, hid, grid_g, p, gp_weight(vis, grid_g, models["gp_dyn"]))[1]
+            fixed = repaired_all(methods[name], vis, hid, grid, p, gp_weight(vis, grid, models[name]), res[name])
+            for sfx, v in fixed.items():
+                res[f"{name}_{sfx}"] = v
+        fixed = None if grid_g is None else repaired_all(
+            methods["gp_dyn_g"], vis, hid, grid_g, p, gp_weight(vis, grid_g, models["gp_dyn"]), res["gp_dyn_g"])
+        for sfx in REPAIRS:
+            res[f"gp_dyn_g_{sfx}"] = res[f"gp_dyn_{sfx}"] if fixed is None else fixed[sfx]
         res["gp_sd"] = gp.predict(vis, hid, models["gp"], return_sd=True)[1]
         out.append(res)
     return out
@@ -290,11 +311,12 @@ def _arb_day(job: tuple, p: dict, models: dict) -> list[dict]:
     hid_idx = rng.choice(n, int(np.clip(round(p["ARB_MASK"] * n), 1, n - 1)), replace=False)
     rows = []
     for scenario, (vis, hid) in [("full", (obs, None)), ("sparse", _split(obs, hid_idx))]:
-        for name in ARB_METHODS:
+        runs = [(name, name, "lp") for name in ARB_METHODS] + [(f"{name}_q", name, "qp") for name in ARB_WEIGHTED]
+        for label, name, how in runs:
             weight = gp_weight(vis, grid, models[name]) if name in ARB_WEIGHTED else None
-            pred, after, iv, d = repaired(methods[name], vis, hid, grid, p, weight)
+            pred, after, iv, d = repaired(methods[name], vis, hid, grid, p, weight, how)
             left = arbitrage.violations(grid, iv + d, tol)
-            row = {"date": obs["date"].iloc[0], "scenario": scenario, "method": name, "nodes": len(grid),
+            row = {"date": obs["date"].iloc[0], "scenario": scenario, "method": label, "nodes": len(grid),
                    **arbitrage.violations(grid, iv, tol), "repair_mean": float(np.abs(d).mean()),
                    "repair_max": float(np.abs(d).max()),
                    "left_after": left["butterfly_any"] or left["calendar_any"]}
@@ -507,7 +529,11 @@ def summary_tables(res: pd.DataFrame, asset: str, p: dict, tables_dir: Path) -> 
              ("gp_dyn", "hist"), ("gp_dyn", "dyn"), ("np", "gp"), ("np_cb", "gp_cb"), ("np_dyn", "gp_dyn"),
              ("gp_dyn_af", "np_dyn"), ("np_dyn", "best_cb"), ("np_dyn", "hist"), ("np_dyn", "dyn"),
              ("gp_dyn_g_af", "gp_dyn_af"), ("gp_dyn_g_af", "gp_af"), ("gp_dyn_g_af", "best_cb"),
-             ("gp_dyn_g_af", "hist"), ("gp_dyn_g_af", "moex_today")]
+             ("gp_dyn_g_af", "hist"), ("gp_dyn_g_af", "moex_today"),
+             ("gp_afq", "gp"), ("gp_afq", "gp_af"), ("gp_afq", "best_cb"), ("gp_dyn_afq", "gp_dyn"),
+             ("gp_dyn_afq", "gp_dyn_af"), ("gp_dyn_g_afq", "gp_dyn_g"), ("gp_dyn_g_afq", "gp_dyn_g_af"),
+             ("gp_dyn_g_afq", "gp_af"), ("gp_dyn_g_afq", "best_cb"), ("gp_dyn_g_afq", "hist"),
+             ("gp_dyn_g_afq", "moex_today")]
 
     def write(r: pd.DataFrame, tag: str) -> None:
         rmse = rmse_table(r, methods, p["N_BOOT"])
@@ -524,6 +550,10 @@ def summary_tables(res: pd.DataFrame, asset: str, p: dict, tables_dir: Path) -> 
         same = (hold["date"] == pd.Timestamp(worst["date"])) & (hold["expiry"] == pd.Timestamp(worst["expiry"]))
         write(hold[~same], f"holdout_trim_{asset}")
         (tables_dir / f"exp_holdout_outlier_{asset}.json").write_text(json.dumps(worst, ensure_ascii=False, indent=2))
+    hold2 = res[res["part"] == "holdout2"]
+    if len(hold2):   # только описание пары: решения по второму контрольному периоду от неё не зависят
+        (tables_dir / f"exp_holdout2_outlier_{asset}.json").write_text(
+            json.dumps(worst_prior_pair(hold2), ensure_ascii=False, indent=2))
 
 
 def save(obs: pd.DataFrame, res: pd.DataFrame, models: dict, lags: pd.DataFrame | None,

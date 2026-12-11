@@ -6,6 +6,7 @@
     python code/main.py --stages forecast figures   # пересчитать только прогноз на h дней (без остального эксперимента)
     python code/main.py --stages summary figures    # пересчитать сводные таблицы по сохранённым результатам
     python code/main.py --asset RTS --stages data sync experiment   # проверка переносимости на RTS
+    python code/main.py --stages quotes figures     # пересчитать проверку по срезам заявок (параметры — из прошлого расчёта)
 
 Параметры — в code/config.py. Числа и таблицы для статьи и слайдов пишутся в paper/generated/.
 """
@@ -34,13 +35,15 @@ from ivs.intraday import sync_asset  # noqa: E402
 
 STAGES = ["data", "sync", "pilot", "experiment", "figures"]
 # Этапы, которые по умолчанию не запускаются: forecast — только прогноз на h дней без остального эксперимента;
-# summary — пересчёт сводных таблиц RMSE и разностей по сохранённым результатам (методы не пересчитываются).
-EXTRA_STAGES = ["forecast", "summary"]
+# summary — пересчёт сводных таблиц RMSE и разностей по сохранённым результатам (методы не пересчитываются);
+# quotes — проверка по срезам заявок с параметрами, сохранёнными прошлым расчётом (срезы копятся каждый день).
+EXTRA_STAGES = ["forecast", "summary", "quotes"]
 PARAMS = ["T_MIN_DAYS", "T_MAX_DAYS", "X_MAX", "GROSS_ERROR", "MIN_POINTS_PER_DAY", "MASKS", "SEEDS",
           "WINGS_Z", "RIDGE", "NOISE", "TAU_LEVEL", "TAU_SLOPE", "TAU_SERIES", "N_BOOT"]
 EXP_PARAMS = ["TRAIN_RANGE", "TEST_RANGE", "FAR_KEEP", "TOPN", "SSVI_RIDGE", "SSVI_FSCALE", "LAGS", "LAG_MASKS",
               "LAG_SEEDS", "ARB_Z_MAX", "ARB_STEP", "ARB_TICKS", "ARB_MASK", "ARB_IV_MIN", "ARB_IV_MAX",
               "BREAKDOWN_MASK", "COVER_LEVELS", "EXAMPLE_DATE", "EXAMPLE_MASK", "GAP_MASK", "HOLDOUT_RANGE",
+              "HOLDOUT2_RANGE", "FC_LONG_RANGE",
               "FC_AR_WINDOW", "FC_GBM", "FC_NN", "FC_BUCKET_LAGS", "GUARD_GAP", "NP_EPOCHS", "NP_BATCH", "NP_LR", "NP_HUBER", "NP_SEEDS",
               "QUOTES_MAX_SPREAD"]
 
@@ -62,7 +65,7 @@ def main() -> None:
         tex = cfg.ROOT / "reports" / "quick" / "pilot_numbers.tex"
     else:
         mode, tag, (start, end), daily = "daily", asset, cfg.PILOT_RANGE, cfg.DAILY_RANGE
-        sync_range = (cfg.TRAIN_RANGE[0], cfg.HOLDOUT_RANGE[1])
+        sync_range = (cfg.TRAIN_RANGE[0], cfg.HOLDOUT2_RANGE[1])
         tables, figs = cfg.TABLES_DIR, cfg.FIGURES_DIR
         tex = cfg.TEX_NUMBERS if main_asset else tables / f"pilot_numbers_{asset}.tex"
     sync_name = f"trades_sync_{asset}" if mode == "daily" else f"trades_sync_{mode}_{asset}"
@@ -72,6 +75,9 @@ def main() -> None:
     if "data" in args.stages:
         dates = daily_dates(client_for(cfg.DATA_DIR), *daily, cfg.WORKERS_IO)
         build_boards(cfg.DATA_DIR, mode, asset, dates, cfg.WORKERS_IO)
+        if mode == "daily":   # длинная история кривых для обучаемых моделей прогноза (сделки по ней не нужны)
+            long_dates = daily_dates(client_for(cfg.DATA_DIR), *cfg.FC_LONG_RANGE, cfg.WORKERS_IO)
+            build_boards(cfg.DATA_DIR, "long", asset, long_dates, cfg.WORKERS_IO)
     if "sync" in args.stages:
         sync_asset(cfg.DATA_DIR, asset, *sync_range, cfg.WORKERS_IO, mode=mode)
     if "pilot" in args.stages and (main_asset or args.quick):
@@ -89,8 +95,9 @@ def main() -> None:
         context = experiment.day_context(board)
         # Прогноз на h дней; из него же — начальное приближение динамического варианта (колонка dyn).
         guarded, removed = forecast.guard_curves(context[0], forecast.traded_pairs(board), p)
+        long = forecast.long_history(cfg.DATA_DIR, asset, board, context[0])
         obs, fc, fc_models = forecast.run(experiment.observations(board, sync, p), context[0], context[1],
-                                          forecast.calendar(board), p, cfg.WORKERS_CPU, guarded)
+                                          forecast.calendar(board), p, cfg.WORKERS_CPU, guarded, long)
         forecast.save(fc, fc_models, asset, p, cfg.DATA_DIR, tables,
                       guard=(removed, forecast.guard_effect(obs, removed, context[1])))
         print(f"forecast done in {time.time() - t0:.0f} s: phi =", {h: round(v, 3) for h, v in fc_models["phi"].items()})
@@ -110,6 +117,15 @@ def main() -> None:
         p = {**params, **{k: getattr(cfg, k) for k in EXP_PARAMS}, "TICK": DEFAULT_TICK[asset]}
         res = pd.read_csv(cfg.DATA_DIR / "processed" / f"exp_results_{asset}.csv.gz", parse_dates=["date", "expiry"])
         experiment.summary_tables(res, asset, p, tables)
+    if "quotes" in args.stages and not args.quick:
+        p = {**params, **{k: getattr(cfg, k) for k in EXP_PARAMS}, "TICK": DEFAULT_TICK[asset]}
+        board, sync = experiment.load(cfg.DATA_DIR, asset)
+        context = experiment.day_context(board)
+        saved = json.loads((tables / f"gp_params_{asset}.json").read_text())
+        fc = {**saved["fc"], "phi": {int(h): v for h, v in saved["fc"]["phi"].items()}}
+        obs = forecast.add_prior(experiment.observations(board, sync, p), context[0], context[1], fc["resid"], fc["phi"][1])
+        q = quotes.run(obs, context, p, {"gp_dyn": saved["gp_dyn"], "fc": fc}, cfg.DATA_DIR / "live" / asset, asset, tables)
+        print(q if q is not None else "no quote snapshots")
     if "figures" in args.stages and (main_asset or args.quick):
         figures.pilot_figures(tables, figs, tag)
         if not args.quick:
