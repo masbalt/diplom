@@ -1,7 +1,8 @@
 """Прогноз поверхности на h торговых дней и прогноз как начальное приближение для восстановления.
 
 Прогноз строится в конце дня t для дня d = t + h и использует только данные не позже дня t.
-Качество считается на всех сделках дня d: из дня d в прогноз не попадает ничего.
+Для оценки берём только даты старта не раньше конца обучения. Прогноз функции
+проверяется в фактически наблюдавшихся точках дня d.
 
 Правила переноса расчётной кривой биржи дня t (обучения не требуют):
   fc_k      — волатильность читается при той же денежности k = ln(K/F)
@@ -82,6 +83,9 @@ def smooth_resid(vis: pd.DataFrame, pts: pd.DataFrame, P: dict) -> np.ndarray:
 
     Сглаживание — апостериорное среднее гауссовского процесса с ядром ivs.gp и параметрами ``P``.
     """
+    vis = vis.dropna(subset=["today"])
+    if vis.empty:
+        return np.zeros(len(pts))
     A, B = gp.arrays(vis, "today"), gp.arrays(pts, None)
     c = cho_factor(gp.kernel(A, A, P) + np.diag(gp.noise_var(A["n"], P)), lower=True)
     return gp.kernel(B, A, P) @ cho_solve(c, A["iv"] - A["prior"])
@@ -89,7 +93,8 @@ def smooth_resid(vis: pd.DataFrame, pts: pd.DataFrame, P: dict) -> np.ndarray:
 
 def fit_resid(obs: pd.DataFrame) -> dict:
     """Параметры ядра для разности «сделка − кривая того же дня» по дням обучающего периода."""
-    return gp.fit([gp.arrays(g, "today") for _, g in obs[obs["part"] == "train"].groupby("date")])
+    train = obs[obs["part"] == "train"].dropna(subset=["today"])
+    return gp.fit([gp.arrays(g, "today") for _, g in train.groupby("date")])
 
 
 def by_series(pts: pd.DataFrame, f) -> np.ndarray:
@@ -308,6 +313,15 @@ def gbm_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, param
     return pd.Series(model.predict(L[FEATURES]), index=pd.MultiIndex.from_frame(L[["date", "expiry"]]))
 
 
+def nn_split(L, cal, h, train_end, val_days):
+    """Метки раннего обучения известны до первого старта валидации."""
+    cutoff = train_end - pd.Timedelta(days=val_days)
+    _, early = level_target(L, cal, h, cutoff)
+    y, fit = level_target(L, cal, h, train_end)
+    val = fit & np.asarray(L["date"] > cutoff)
+    return y, fit, early, val
+
+
 def nn_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, params: dict) -> tuple[pd.Series, int]:
     """То же, что ``gbm_shift``, но нейросетью; возвращает прогноз и выбранное число эпох.
 
@@ -317,14 +331,15 @@ def nn_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, params
     любая обученная сеть хуже нулевого прогноза; тогда прогноз изменения равен нулю. С выбранным
     числом эпох сети обучаются заново на всём обучающем периоде, прогноз — среднее по сетям.
     """
-    y, fit = level_target(L, cal, h, train_end)
+    y, fit, early, val = nn_split(L, cal, h, train_end, params["val_days"])
     X = L[FEATURES].to_numpy(float)
-    Z = np.nan_to_num((X - np.nanmean(X[fit], axis=0)) / (np.nanstd(X[fit], axis=0) + 1e-12))
-    scale = float(y[fit].std())
     torch.set_num_threads(1)
-    Zt, yt = torch.tensor(Z, dtype=torch.float32), torch.tensor(np.nan_to_num(y) / scale, dtype=torch.float32)
-    val = fit & np.asarray(L["date"] > train_end - pd.Timedelta(days=params["val_days"]))
     index = pd.MultiIndex.from_frame(L[["date", "expiry"]])
+
+    def normalized(rows):
+        scale = max(float(y[rows].std()), 1e-12)
+        Z = np.nan_to_num((X - np.nanmean(X[rows], axis=0)) / (np.nanstd(X[rows], axis=0) + 1e-12))
+        return torch.tensor(Z, dtype=torch.float32), torch.tensor(np.nan_to_num(y) / scale, dtype=torch.float32), scale
 
     def train(rows: np.ndarray, epochs: int, seed: int, watch: np.ndarray | None = None):
         torch.manual_seed(seed)
@@ -343,11 +358,15 @@ def nn_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, params
         return net, losses
 
     seeds = range(params["seeds"])
-    curve = np.mean([train(fit & ~val, params["max_epochs"], seed, watch=val)[1] for seed in seeds], axis=0)
+    if not early.any() or not val.any():
+        return pd.Series(0.0, index=index), 0
+    Zt, yt, _ = normalized(early)
+    curve = np.mean([train(early, params["max_epochs"], seed, watch=val)[1] for seed in seeds], axis=0)
     zero = float((yt[torch.tensor(val)] ** 2).mean())            # ошибка нулевого прогноза на тех же днях
     epochs = int(np.argmin([zero, *curve])) * params["check"]
     if epochs == 0:
         return pd.Series(0.0, index=index), 0
+    Zt, yt, scale = normalized(fit)
     nets = [train(fit, epochs, seed)[0] for seed in seeds]
     with torch.no_grad():
         preds = [net(Zt).squeeze(-1).numpy() * scale for net in nets]
@@ -357,6 +376,14 @@ def nn_shift(L: pd.DataFrame, cal: dict, h: int, train_end: pd.Timestamp, params
 def _ar_dev(smiles: dict, p: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     fac = factor_table(smiles, p)
     return fac, fac - fac.rolling(p["FC_AR_WINDOW"], min_periods=p["FC_AR_WINDOW"] // 3).mean()
+
+
+def eligible_frames(fr: pd.DataFrame, train_end: pd.Timestamp) -> pd.DataFrame:
+    """Обучение ограничено датой цели, проверка — датой старта прогноза."""
+    train = fr["part"] == "train"
+    if (fr["date"] <= fr["origin"]).any() or (fr.loc[train, "date"] > train_end).any():
+        raise ValueError("Нарушена хронология прогноза")
+    return fr[train | (fr["origin"] >= train_end)]
 
 
 def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict,
@@ -369,6 +396,7 @@ def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict,
     авторегрессии факторов; ``nn_epochs`` — выбранное число эпох нейросети (``*_long`` — для длинной истории).
     """
     train_end = pd.Timestamp(p["TRAIN_RANGE"][1])
+    fr = eligible_frames(fr, train_end)
     fac, dev = _ar_dev(smiles, p)
     L = level_table(smiles, cal, p)
     models = {"phi": {}, "phi_curve": {}, "ar_beta": {}, "nn_epochs": {}}
@@ -408,10 +436,14 @@ def fit_apply(fr: pd.DataFrame, smiles: dict, cal: dict, p: dict,
 # --- сводные таблицы ---------------------------------------------------------------------
 
 def rmse_table(fr: pd.DataFrame, n_boot: int) -> pd.DataFrame:
-    """RMSE прогнозов на сделках дня d с интервалами бутстрепом по дням, по горизонтам."""
+    """RMSE с интервалами по дням и MAE по тем же целям на каждом горизонте."""
     methods = [m for m in METHODS if m in fr]
-    return pd.concat([pilot.rmse_with_ci(r, methods, n_boot).assign(h=h, n_points=len(r), days=r["date"].nunique())
-                      for h, r in fr.groupby("h")], ignore_index=True)
+    rows = []
+    for h, r in fr.groupby("h"):
+        scores = pilot.rmse_with_ci(r, methods, n_boot)
+        mae = 100 * r[methods].sub(r["iv"], axis=0).abs().mean()
+        rows.append(scores.assign(h=h, n_points=len(r), days=r["date"].nunique(), mae=scores["method"].map(mae)))
+    return pd.concat(rows, ignore_index=True)
 
 
 def diff_table(fr: pd.DataFrame, n_boot: int) -> pd.DataFrame:

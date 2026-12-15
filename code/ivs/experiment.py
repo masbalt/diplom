@@ -15,11 +15,8 @@
   * исправление арбитража квадратичной задачей (``*_afq``, ivs.arbitrage, ``method="qp"``) рядом с
     линейной (``*_af``): выбрано по обучающему периоду до расчёта на втором контрольном;
   * нейросетевой метод сравнения (ivs.neural) с теми же начальными приближениями;
-  * контрольный период HOLDOUT_RANGE: дни после тестового периода, по которым не принималось
-    ни одного решения. Качество на них считается теми же функциями и пишется в таблицы
-    ``exp_*_holdout_*``;
-  * второй контрольный период HOLDOUT2_RANGE (таблицы ``exp_*_holdout2_*``): дни после первого,
-    скачанные, когда были зафиксированы решения, принятые после расчёта на первом.
+  * два периода после теста (таблицы ``exp_*_holdout_*`` и ``exp_*_holdout2_*``).
+    При повторном расчёте оба периода уже известны.
 
 Случайные маски совпадают с пилотом (тот же генератор и порядок), поэтому числа старых
 методов воспроизводятся один в один.
@@ -86,6 +83,11 @@ def observations(board: pd.DataFrame, sync: pd.DataFrame, p: dict) -> pd.DataFra
                              obs["date"] >= pd.Timestamp(p["HOLDOUT_RANGE"][0]),
                              obs["date"] >= pd.Timestamp(p["TEST_RANGE"][0])], ["holdout2", "holdout", "test"], "train")
     obs = obs[(obs["part"] != "train") | (obs["date"] <= pd.Timestamp(p["TRAIN_RANGE"][1]))]
+    mismatches = obs.attrs.pop("mismatches_by_date")
+    obs.attrs["mismatches_by_part"] = {}
+    for part in ("train", *PARTS):
+        start, end = map(pd.Timestamp, p[part.upper() + "_RANGE"])
+        obs.attrs["mismatches_by_part"][part] = sum(n for d, n in mismatches.items() if start <= d <= end)
     return obs.reset_index(drop=True)
 
 
@@ -115,21 +117,28 @@ def train(obs: pd.DataFrame, p: dict, workers: int) -> dict:
 
 # --- вчерашние кривые и сетка дня -----------------------------------------------
 
-def day_context(board: pd.DataFrame) -> tuple[dict, dict, pd.Series]:
-    """Расчётные кривые по дням, предыдущий торговый день и медианная цена фьючерса дня."""
+def day_context(board: pd.DataFrame) -> tuple[dict, dict, pd.Series, dict]:
+    """Кривые, предыдущая дата, медиана F и справочник серий без признаков торгов."""
     dates = sorted(board["date"].unique())
-    return pilot.settle_smiles(board), dict(zip(dates[1:], dates[:-1])), board.groupby("date")["F"].median()
+    listed = board[["date", "expiry", "underlying"]].drop_duplicates()
+    if listed.duplicated(["date", "expiry"]).any():
+        raise ValueError("Одной экспирации соответствуют разные фьючерсы")
+    listed["T"] = (listed["expiry"] - listed["date"]).dt.days / 365.0
+    return (pilot.settle_smiles(board), dict(zip(dates[1:], dates[:-1])),
+            board.groupby("date")["F"].median(), dict(tuple(listed.groupby("date"))))
 
 
-def day_grid(obs: pd.DataFrame, s_prev, p: dict, s_today=None, dyn: tuple | None = None) -> pd.DataFrame:
+def day_grid(listed: pd.DataFrame, s_prev, p: dict, s_today=None, dyn: tuple | None = None) -> pd.DataFrame:
     """Сетка для проверки арбитража по сериям дня; в узлах — вчерашняя (и сегодняшняя) кривая.
 
     ``dyn`` — аргументы forecast.dyn_prior (сделки предыдущего дня, ядро разности, доля переноса):
     тогда в узлах считаются ещё начальные приближения ``hist_x`` и ``dyn``.
     """
-    ser = obs[["expiry", "T"]].drop_duplicates().copy()
+    days = (listed["T"] * 365).round()
+    ser = listed[days.between(p["T_MIN_DAYS"], p["T_MAX_DAYS"])].copy()
     ser["atm"] = [float(s_prev(e, np.array([0.0]), T)[0]) for e, T in zip(ser["expiry"], ser["T"])]
     grid = arbitrage.make_grid(ser, p["ARB_Z_MAX"], p["ARB_STEP"])
+    grid["underlying"] = grid["expiry"].map(ser.set_index("expiry")["underlying"])
     for col, smiles in (("hist", s_prev), ("today", s_today)):
         if smiles is not None:
             grid[col] = np.nan
@@ -156,7 +165,7 @@ def repaired(method, vis: pd.DataFrame, hid: pd.DataFrame, grid: pd.DataFrame, p
     iv = np.clip(method(vis, grid), p["ARB_IV_MIN"], p["ARB_IV_MAX"])
     d = arbitrage.repair(grid, iv, weight, how) - iv
     pred = method(vis, hid) if hid is not None else None
-    after = pred + arbitrage.shift_points(grid, d, hid) if hid is not None else None
+    after = arbitrage.PriceInterpolator(grid, hid)(iv + d, pred) if hid is not None else None
     return pred, after, iv, d
 
 
@@ -164,7 +173,8 @@ def repaired_all(method, vis: pd.DataFrame, hid: pd.DataFrame, grid: pd.DataFram
                  pred: np.ndarray) -> dict:
     """Прогноз ``pred`` в ``hid`` после исправления арбитража каждым способом из REPAIRS."""
     iv = np.clip(method(vis, grid), p["ARB_IV_MIN"], p["ARB_IV_MAX"])
-    return {sfx: pred + arbitrage.shift_points(grid, arbitrage.repair(grid, iv, weight, how) - iv, hid)
+    interpolate = arbitrage.PriceInterpolator(grid, hid)
+    return {sfx: interpolate(arbitrage.repair(grid, iv, weight, how), pred)
             for sfx, how in REPAIRS.items()}
 
 
@@ -214,12 +224,12 @@ def _split(obs: pd.DataFrame, hid_idx: np.ndarray):
 
 
 def run_day(job: tuple, p: dict, models: dict) -> list[pd.DataFrame]:
-    obs, s_prev, vis_prev, s_guard = job
+    obs, s_prev, vis_prev, s_guard, listed = job
     obs = obs.reset_index(drop=True)
     methods = make_methods(models, p)
-    grid = day_grid(obs, s_prev, p, dyn=dyn_args(models, vis_prev))
+    grid = day_grid(listed, s_prev, p, dyn=dyn_args(models, vis_prev))
     # Сетка для варианта с защитой нужна только в дни, когда защита убрала серию из вчерашних кривых.
-    grid_g = None if s_guard is None else day_grid(obs, s_guard, p, dyn=dyn_args(models, vis_prev)).rename(
+    grid_g = None if s_guard is None else day_grid(listed, s_guard, p, dyn=dyn_args(models, vis_prev)).rename(
         columns={"dyn": "dyn_g"})
     out = []
     for scheme, param, seed, hid_idx in mask_configs(obs, p):
@@ -249,10 +259,10 @@ def run(obs: pd.DataFrame, context: tuple, p: dict, models: dict, workers: int,
     """Результаты по скрытым точкам тестового и контрольного периодов для всех схем и методов.
 
     ``guarded`` — кривые по дням после forecast.guard_curves (для варианта с защитой)."""
-    smiles, prev, _ = context
+    smiles, prev, _, listed = context
     by_day = dict(tuple(obs.groupby("date")))
     guarded = guarded or smiles
-    jobs = [(g, smiles[prev[d]], by_day.get(prev[d]), None if guarded[prev[d]] is smiles[prev[d]] else guarded[prev[d]])
+    jobs = [(g, smiles[prev[d]], by_day.get(prev[d]), None if guarded[prev[d]] is smiles[prev[d]] else guarded[prev[d]], listed[d])
             for d, g in by_day.items() if g["part"].iloc[0] in PARTS]
     with ProcessPoolExecutor(workers) as pool:
         parts = pool.map(partial(run_day, p=p, models=models), jobs, chunksize=4)
@@ -270,6 +280,8 @@ def _lag_day(obs: pd.DataFrame, p: dict, models: dict) -> list[pd.DataFrame]:
     for m in p["LAG_MASKS"]:
         for seed in range(p["LAG_SEEDS"]):
             vis, hid = _split(obs, rng.choice(n, int(np.clip(round(m * n), 1, n - 1)), replace=False))
+            gp_cb = gp.predict(vis, hid, models["gp_cb"], prior=None)
+            cb_ssvi = ssvi.cb_ssvi(vis, hid, p["SSVI_RIDGE"], p["SSVI_FSCALE"])
             for h in p["LAGS"]:
                 col = f"hist_lag{h}"
                 v, q = vis.assign(hist=vis[col]), hid.assign(hist=hid[col])
@@ -278,8 +290,7 @@ def _lag_day(obs: pd.DataFrame, p: dict, models: dict) -> list[pd.DataFrame]:
                 res["hist"] = q["hist"].to_numpy()
                 res["hist_cb"] = recon.hist_cb(v, q, prior)
                 res["gp"] = gp.predict(v, q, models[f"gp_lag{h}"])
-                res["gp_cb"] = gp.predict(vis, hid, models["gp_cb"], prior=None)
-                res["cb_ssvi"] = ssvi.cb_ssvi(vis, hid, p["SSVI_RIDGE"], p["SSVI_FSCALE"])
+                res["gp_cb"], res["cb_ssvi"] = gp_cb, cb_ssvi
                 out.append(res)
     return out
 
@@ -301,10 +312,12 @@ def run_lags(obs: pd.DataFrame, p: dict, models: dict, workers: int) -> pd.DataF
 # --- статический арбитраж ---------------------------------------------------------
 
 def _arb_day(job: tuple, p: dict, models: dict) -> list[dict]:
-    obs, s_prev, s_today, F, vis_prev = job
+    obs, s_prev, s_today, F, vis_prev, listed = job
     obs = obs.reset_index(drop=True)
     methods = make_methods(models, p)
-    grid = day_grid(obs, s_prev, p, s_today, dyn_args(models, vis_prev))
+    grid = day_grid(listed, s_prev, p, s_today, dyn_args(models, vis_prev))
+    dense = arbitrage.refined_grid(grid)
+    interpolate = arbitrage.PriceInterpolator(grid, dense)
     tol = p["ARB_TICKS"] * p["TICK"] / F
     n = len(obs)
     rng = np.random.default_rng(int(obs["date"].iloc[0].strftime("%Y%m%d")) + 2)
@@ -316,12 +329,15 @@ def _arb_day(job: tuple, p: dict, models: dict) -> list[dict]:
             weight = gp_weight(vis, grid, models[name]) if name in ARB_WEIGHTED else None
             pred, after, iv, d = repaired(methods[name], vis, hid, grid, p, weight, how)
             left = arbitrage.violations(grid, iv + d, tol)
+            check = arbitrage.violations(dense, interpolate(iv + d, np.full(len(dense), np.nan)), tol)
             row = {"date": obs["date"].iloc[0], "scenario": scenario, "method": label, "nodes": len(grid),
                    **arbitrage.violations(grid, iv, tol), "repair_mean": float(np.abs(d).mean()),
                    "repair_max": float(np.abs(d).max()),
+                   "left_dense": check["butterfly_any"] or check["calendar_any"],
                    "left_after": left["butterfly_any"] or left["calendar_any"]}
             if hid is not None:
-                zone = arbitrage.shift_points(grid, np.ones(len(grid)), hid) > 0
+                zone = arbitrage.PriceInterpolator(grid, hid).inside
+                row["sq_zone"] = float(((after[zone] - hid["iv"].to_numpy()[zone]) ** 2).sum())
                 row.update(n=len(hid), n_zone=int(zone.sum()), sq_before=float(((pred - hid["iv"]) ** 2).sum()),
                            sq_after=float(((after - hid["iv"]) ** 2).sum()))
             rows.append(row)
@@ -330,9 +346,9 @@ def _arb_day(job: tuple, p: dict, models: dict) -> list[dict]:
 
 def run_arbitrage(obs: pd.DataFrame, context: tuple, p: dict, models: dict, workers: int) -> pd.DataFrame:
     """Нарушения арбитража на сетке и размер исправления для каждого метода, по дням теста."""
-    smiles, prev, F = context
+    smiles, prev, F, listed = context
     by_day = dict(tuple(obs.groupby("date")))
-    jobs = [(g, smiles[prev[d]], smiles[d], float(F[d]), by_day.get(prev[d]))
+    jobs = [(g, smiles[prev[d]], smiles[d], float(F[d]), by_day.get(prev[d]), listed[d])
             for d, g in by_day.items() if g["part"].iloc[0] == "test"]
     with ProcessPoolExecutor(workers) as pool:
         parts = pool.map(partial(_arb_day, p=p, models=models), jobs, chunksize=4)
@@ -348,10 +364,14 @@ def arbitrage_table(arb: pd.DataFrame) -> pd.DataFrame:
                "butterfly_share": g["butterfly_share"].mean(), "calendar_share": g["calendar_share"].mean(),
                "repair_mean_vp": 100 * g["repair_mean"].mean(),
                "repair_max_vp": 100 * g.loc[g["repair_max"] > 0, "repair_max"].median(),
-               "left_after": g["left_after"].mean()}
+               "left_after": g["left_after"].mean(), "left_dense": g["left_dense"].mean()}
+        for label in ("same", "cross"):
+            row[label + "_pairs"] = g[label + "_pairs"].sum()
+            row[label + "_bad"] = g[label + "_bad"].sum()
         if scenario == "sparse":
             row["rmse_before"] = 100 * np.sqrt(g["sq_before"].sum() / g["n"].sum())
             row["rmse_after"] = 100 * np.sqrt(g["sq_after"].sum() / g["n"].sum())
+            row["rmse_zone"] = 100 * np.sqrt(g["sq_zone"].sum() / g["n_zone"].sum())
             row["zone_share"] = g["n_zone"].sum() / g["n"].sum()
         rows.append(row)
     return pd.DataFrame(rows)
@@ -364,7 +384,7 @@ def example_day(obs: pd.DataFrame, context: tuple, p: dict, models: dict) -> pd.
 
     Строки ``kind``: visible / hidden — сделки; curve — значения методов на сетке по k.
     """
-    smiles, prev, _ = context
+    smiles, prev, *_ = context
     date = pd.Timestamp(p["EXAMPLE_DATE"])
     day = obs[obs["date"] == date].reset_index(drop=True)
     n = len(day)
@@ -481,7 +501,7 @@ def series_gap(res: pd.DataFrame, mask: float, method: str = "gp") -> dict:
     worst = int((g["diff"].cumsum() < total).sum() + 1) if total > 0 else 0
     w = g.head(worst)
     return {"mask": mask, "total": len(g), "worst": worst,
-            "hist_rmse": float(100 * np.sqrt(w["hist"].sum() / w["n"].sum())) if worst else float("nan"),
+            "hist_rmse": float(100 * np.sqrt(w["hist"].sum() / w["n"].sum())) if worst else None,
             "hist_rmse_rest": float(100 * np.sqrt(g["hist"].iloc[worst:].sum() / g["n"].iloc[worst:].sum()))}
 
 
@@ -511,6 +531,59 @@ def worst_prior_pair(res: pd.DataFrame) -> dict:
             "share_sse": float(worst["sum"] / sq["sum"].sum()), "pairs": len(sq)}
 
 
+def forecast_constraints(obs, context, p, fc) -> pd.DataFrame:
+    """Сырые прогнозы на горизонте h. Список серий и допуск известны в день старта."""
+    smiles, _, F, listed = context
+    dates = sorted(listed)
+    by_day = dict(tuple(obs.groupby("date")))
+    test = set(obs.loc[obs["part"] == "test", "date"])
+    rows = []
+    for h, phi in fc["phi"].items():
+        for t, d in zip(dates, dates[h:]):
+            if d not in test or t < pd.Timestamp(p["TRAIN_RANGE"][1]):
+                continue
+            series = listed[t].assign(T=(listed[t]["expiry"] - d).dt.days / 365.0)
+            grid = day_grid(series, smiles[t], p, dyn=(by_day.get(t), fc["resid"], phi))
+            for method, col in (("fc_x", "hist_x"), ("fc_carry", "dyn")):
+                v = grid[col].to_numpy()
+                check = arbitrage.violations(grid, np.maximum(v, arbitrage.IV_FLOOR), p["ARB_TICKS"] * p["TICK"] / F[t])
+                rows.append(dict(h=h, method=method, days=1, nonpositive=int((v <= 0).any()),
+                                 butterfly=int(check["butterfly_any"]), calendar=int(check["calendar_any"]),
+                                 any_days=int(check["butterfly_any"] or check["calendar_any"] or (v <= 0).any())))
+    return pd.DataFrame(rows).groupby(["h", "method"], as_index=False).sum()
+
+
+def quality_table(obs, p) -> pd.DataFrame:
+    """Проверка объёма и расхождения с расчётной кривой по уникальным контракто-дням."""
+    errors = obs.attrs["mismatches_by_part"]
+    rows = []
+    for part, r in obs.groupby("part"):
+        gap = (r["iv"] - r["today"]).abs()
+        worst = r.loc[gap.idxmax()]
+        rows.append(dict(part=part, n=len(r), volume_mismatches=errors[part],
+                         unmatched_minutes=int(r["n_unmatched"].sum()), missing_reference=int(gap.isna().sum()),
+                         gap_above=int((gap > p["REFERENCE_GAP"]).sum()), date=worst["date"], expiry=worst["expiry"],
+                         strike=worst["strike"], iv=worst["iv"], reference=worst["today"], volume=worst["vol_sync"]))
+    return pd.DataFrame(rows)
+
+
+def sensitivity_table(res, p) -> pd.DataFrame:
+    """Меняется только набор оцениваемых целей. Обучение и видимые точки неизменны."""
+    rows = []
+    for part, data in res.groupby("part"):
+        for scheme, m, r in _groups(data):
+            ok = (r["iv"] - r["moex_today"]).abs() <= p["REFERENCE_GAP"]
+            for subset, q in (("all", r), ("within_gap", r[ok])):
+                for method in ["gp_af", "gp_afq", "gp_dyn_g_afq", "gp", "cb_ssvi", "hist", "moex_today"]:
+                    err = 100 * (q[method] - q["iv"])
+                    base = 100 * (q["cb_ssvi"] - q["iv"])
+                    rmse, mae = np.sqrt((err**2).mean()), err.abs().mean()
+                    rows.append(dict(part=part, scheme=scheme, mask=m, subset=subset, n=len(q), method=method,
+                                     rmse=rmse, mae=mae, rmse_minus_ssvi=rmse-np.sqrt((base**2).mean()),
+                                     mae_minus_ssvi=mae-base.abs().mean()))
+    return pd.DataFrame(rows)
+
+
 def summary_tables(res: pd.DataFrame, asset: str, p: dict, tables_dir: Path) -> None:
     """RMSE и разности методов по сценариям для тестового и контрольного периодов.
 
@@ -534,6 +607,8 @@ def summary_tables(res: pd.DataFrame, asset: str, p: dict, tables_dir: Path) -> 
              ("gp_dyn_afq", "gp_dyn_af"), ("gp_dyn_g_afq", "gp_dyn_g"), ("gp_dyn_g_afq", "gp_dyn_g_af"),
              ("gp_dyn_g_afq", "gp_af"), ("gp_dyn_g_afq", "best_cb"), ("gp_dyn_g_afq", "hist"),
              ("gp_dyn_g_afq", "moex_today")]
+
+    sensitivity_table(res, p).to_csv(tables_dir / f"exp_sensitivity_{asset}.csv", index=False)
 
     def write(r: pd.DataFrame, tag: str) -> None:
         rmse = rmse_table(r, methods, p["N_BOOT"])
@@ -566,6 +641,7 @@ def save(obs: pd.DataFrame, res: pd.DataFrame, models: dict, lags: pd.DataFrame 
     """
     tables_dir.mkdir(parents=True, exist_ok=True)
     res.to_csv(Path(data_dir) / "processed" / f"exp_results_{asset}.csv.gz", index=False)
+    quality_table(obs, p).to_csv(tables_dir / f"exp_quality_{asset}.csv", index=False)
     summary_tables(res, asset, p, tables_dir)
     res = res[res["part"] == "test"]
 
@@ -593,6 +669,7 @@ def save(obs: pd.DataFrame, res: pd.DataFrame, models: dict, lags: pd.DataFrame 
     if lags is not None:
         lags.to_csv(tables_dir / f"exp_lags_{asset}.csv", index=False)
     if arb is not None:
+        arb.to_csv(Path(data_dir) / "processed" / f"exp_arbitrage_days_{asset}.csv.gz", index=False)
         arbitrage_table(arb).to_csv(tables_dir / f"exp_arbitrage_{asset}.csv", index=False)
     if example is not None:
         example.to_csv(tables_dir / f"exp_example_{asset}.csv", index=False)
@@ -609,7 +686,7 @@ def save(obs: pd.DataFrame, res: pd.DataFrame, models: dict, lags: pd.DataFrame 
         **{f"{name}_points": len(o) for name, o in parts.items()},
         "points_per_day_median": float(parts["test"].groupby("date").size().median()),
         "series_per_day_median": float(parts["test"].groupby("date")["expiry"].nunique().median()),
-        "gross_removed": obs.attrs.get("gross_removed"),
+        "volume_mismatches": obs.attrs["volume_mismatches"],
         "params": p,
     }
     (tables_dir / f"exp_info_{asset}.json").write_text(json.dumps(info, ensure_ascii=False, indent=2))

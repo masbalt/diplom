@@ -37,9 +37,9 @@ VARIANTS = {"lp": ("lp", True), "qp": ("qp", True), "qp_nowt": ("qp", False)}   
 
 
 def run_day(job: tuple, p: dict, P: dict) -> pd.DataFrame:
-    obs, s_prev = job
+    obs, s_prev, listed = job
     obs = obs.reset_index(drop=True)
-    grid = experiment.day_grid(obs, s_prev, p)
+    grid = experiment.day_grid(listed, s_prev, p)
     out = []
     for scheme, param, seed, hid_idx in experiment.mask_configs(obs, p):
         vis, hid = experiment._split(obs, hid_idx)
@@ -48,9 +48,10 @@ def run_day(job: tuple, p: dict, P: dict) -> pd.DataFrame:
         res = hid[["date", "iv"]].copy()
         res["scheme"], res["mask"], res["seed"] = scheme, param, seed
         res["gp"] = gp.predict(vis, hid, P)
+        interpolate = arbitrage.PriceInterpolator(grid, hid)
         for name, (how, weighted) in VARIANTS.items():
             fixed = arbitrage.repair(grid, iv, w if weighted else None, how)
-            res[name] = res["gp"] + arbitrage.shift_points(grid, fixed - iv, hid)
+            res[name] = interpolate(fixed, res["gp"])
         out.append(res)
     return pd.concat(out, ignore_index=True)
 
@@ -64,11 +65,11 @@ def main() -> None:
          "TICK": DEFAULT_TICK[asset]}
     board, sync = experiment.load(cfg.DATA_DIR, asset)
     obs = experiment.observations(board, sync, p)
-    smiles, prev, _ = experiment.day_context(board)
+    smiles, prev, _, listed = experiment.day_context(board)
     train = obs[obs["part"] == "train"]
     fit, val = train[train["date"] <= FIT_END], train[train["date"] >= VAL_START]
     P = gp.fit([gp.arrays(g, "hist") for _, g in fit.groupby("date")])
-    jobs = [(g, smiles[prev[d]]) for d, g in val.groupby("date")]
+    jobs = [(g, smiles[prev[d]], listed[d]) for d, g in val.groupby("date")]
     with ProcessPoolExecutor(cfg.WORKERS_CPU) as pool:
         res = pd.concat(pool.map(partial(run_day, p=p, P=P), jobs, chunksize=2), ignore_index=True)
     rows = []

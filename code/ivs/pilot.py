@@ -9,8 +9,7 @@
   wings  — скрыты все точки с |z| > WINGS_Z, видны только точки около ATM;
   slice  — скрыта целиком одна серия (по очереди каждая), видны остальные.
 
-``moex_today`` — расчётная кривая дня D, построенная по полному стакану дня D:
-справочный уровень, а не конкурент в разреженной постановке.
+``moex_today`` — расчётная кривая дня D, используемая как справочный ориентир.
 """
 from __future__ import annotations
 
@@ -41,35 +40,44 @@ def build_observations(board: pd.DataFrame, sync: pd.DataFrame, p: dict, smiles:
 
     ``lags`` — дополнительные колонки ``hist_lag{h}``: расчётная кривая h торговых дней назад.
     """
-    obs = sync.merge(board[["date", "expiry", "strike", "T", "z"]], on=["date", "expiry", "strike"])
+    if not {"vol_window", "vol_daily"} <= set(sync):
+        raise ValueError("Устаревший формат минутных данных. Повторите этап sync для этого актива.")
+    obs = sync.copy()
+    obs["T"] = (obs["expiry"] - obs["date"]).dt.days / 365.0
     obs = obs.rename(columns={"iv_sync": "iv", "k_sync": "k"})
     obs["x"] = obs["k"] / np.sqrt(obs["T"])
     obs["sqrtT"] = np.sqrt(obs["T"])
     days = obs["T"] * 365
-    obs = obs[(days >= p["T_MIN_DAYS"]) & (days <= p["T_MAX_DAYS"]) & (obs["x"].abs() <= p["X_MAX"])]
+    obs = obs[days.between(p["T_MIN_DAYS"], p["T_MAX_DAYS"]) & (obs["x"].abs() <= p["X_MAX"])]
+    matched = obs["vol_window"] == obs["vol_daily"]
+    mismatches = obs.loc[~matched, "date"].value_counts().to_dict()
+    obs = obs[matched].reset_index(drop=True)
 
     smiles = settle_smiles(board) if smiles is None else smiles
     dates = sorted(board["date"].unique())
     back = {h: dict(zip(dates[h:], dates[:-h])) for h in {1, *lags}}
-    cols = {"today": np.full(len(obs), np.nan), **{h: np.full(len(obs), np.nan) for h in back}}
+    cols = {"today": np.full(len(obs), np.nan), "atm": np.full(len(obs), np.nan),
+            **{h: np.full(len(obs), np.nan) for h in back}}
     for (d, e), g in obs.groupby(["date", "expiry"]):
         idx = obs.index.get_indexer(g.index)
         T = float(g["T"].iloc[0])
         for h, prev in back.items():
             if d in prev and prev[d] in smiles:
                 cols[h][idx] = smiles[prev[d]](e, g["k"].to_numpy(), T)
+                if h == 1:
+                    cols["atm"][idx] = smiles[prev[d]](e, np.array([0.0]), T)[0]
         if d in smiles:
             cols["today"][idx] = smiles[d](e, g["k"].to_numpy(), T)
     obs["hist"], obs["today"] = cols[1], cols["today"]
     for h in lags:
         obs[f"hist_lag{h}"] = cols[h]
-    obs = obs.dropna(subset=["hist", "today", "iv"])
-    # Очистка грубых ошибок сделок (≈0.5 % точек): одинакова для всех методов.
-    gross = (obs["iv"] - obs["today"]).abs() > p["GROSS_ERROR"]
-    obs = obs[~gross]
+    # Кривая текущего дня нужна только для диагностики и для истории будущих дней.
+    obs["z"] = obs["x"] / cols["atm"]
+    obs = obs.dropna(subset=["hist", "iv", "z"])
     n = obs.groupby("date")["iv"].transform("size")
     out = obs[n >= p["MIN_POINTS_PER_DAY"]].reset_index(drop=True)
-    out.attrs["gross_removed"] = int(gross.sum())
+    out.attrs["mismatches_by_date"] = mismatches
+    out.attrs["volume_mismatches"] = int((~matched).sum())
     return out
 
 
@@ -143,6 +151,8 @@ def _select(res: pd.DataFrame, scheme: str, mask: float | None) -> pd.DataFrame:
 
 def _day_sums(r: pd.DataFrame, methods: list[str]) -> tuple[np.ndarray, np.ndarray]:
     sq = pd.DataFrame({m: (100 * (r[m] - r["iv"])) ** 2 for m in methods})
+    if not np.isfinite(sq.to_numpy()).all():
+        raise ValueError("Для парного сравнения нужны конечные прогнозы на общей выборке")
     sq["date"] = r["date"].to_numpy()
     g = sq.groupby("date")
     return g[methods].sum().to_numpy(), g.size().to_numpy()
@@ -240,7 +250,7 @@ def save(obs: pd.DataFrame, res: pd.DataFrame, asset: str, start: str, end: str,
         "requested_period": f"{start}..{end}",
         "days": int(obs["date"].nunique()),
         "points": len(obs),
-        "gross_removed": obs.attrs.get("gross_removed"),
+        "volume_mismatches": obs.attrs["volume_mismatches"],
         "points_per_day_median": float(obs.groupby("date").size().median()),
         "series_per_day_median": float(obs.groupby("date")["expiry"].nunique().median()),
         "intraday_iv_std_vp_median": float(100 * obs["iv_sync_std"].median()),

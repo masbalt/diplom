@@ -30,7 +30,6 @@ from torch import nn
 
 SCALE = 100.0        # остатки подаются в сеть в п.п. волатильности
 PAIR_FEATURES = 6
-_nets: dict = {}     # сети, уже собранные в этом процессе (ключ — имя варианта)
 
 
 def tensors(day: pd.DataFrame, prior: str | None) -> dict:
@@ -178,16 +177,20 @@ def fit_all(train: pd.DataFrame, priors: dict[str, str | None], p: dict, workers
 
 # --- восстановление -----------------------------------------------------------------------
 
+_nets: dict[str, tuple[list[dict], list[Net]]] = {}
+
+
 def _load(name: str, states: list[dict]) -> list[Net]:
-    if name not in _nets:
+    # У Si и RTS одинаковые названия вариантов. Храним ссылку на загруженный набор весов.
+    if name not in _nets or _nets[name][0] is not states:
         torch.set_num_threads(1)
         nets = []
         for state in states:
             net = Net()
             net.load_state_dict({k: torch.as_tensor(v) for k, v in state.items()})
             nets.append(net.eval())
-        _nets[name] = nets
-    return _nets[name]
+        _nets[name] = (states, nets)
+    return _nets[name][1]
 
 
 def predict(vis: pd.DataFrame, hid: pd.DataFrame, model: dict, name: str) -> np.ndarray:

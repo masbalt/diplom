@@ -1,6 +1,6 @@
 """Рисунки проекта. Только визуализация: читает сохранённые таблицы, ничего не пересчитывает.
 
-Шрифт — Nimbus Roman (клон Times с кириллицей), как Tempora в статье; формулы — STIX.
+Шрифт — Liberation Serif с кириллицей в формате TrueType. Формулы набраны STIX.
 Рисунки сохраняются в PDF (вектор, для статьи и слайдов) и PNG (для README/отчёта).
 """
 from __future__ import annotations
@@ -23,13 +23,13 @@ LABELS = {
     "cb_quad": "только текущая доска: квадратичная улыбка",
     "cb_svi": "только текущая доска: SVI",
     "hist_cb": "история + текущая доска",
-    "moex_today": "кривая MOEX дня D (полный стакан, справочно)",
+    "moex_today": "кривая MOEX дня D (справочно)",
 }
 
 
 def style() -> None:
     plt.rcParams.update({
-        "font.family": "serif", "font.serif": ["Nimbus Roman", "Liberation Serif", "DejaVu Serif"],
+        "font.family": "serif", "font.serif": ["Liberation Serif", "DejaVu Serif"],
         "mathtext.fontset": "stix", "pdf.fonttype": 42,
         "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
         "axes.edgecolor": GRID, "axes.labelcolor": INK_2, "xtick.color": INK_2, "ytick.color": INK_2,
@@ -134,7 +134,7 @@ EXP_STYLE = {
     "moex_today": (INK_2, ":", None, "кривая биржи дня $t$ (справочно)"),
 }
 EXP_LINES = ["cb_quad", "cb_ssvi", "hist", "hist_cb", "gp_af", "moex_today"]
-TICKS_Y = [0.6, 0.8, 1, 1.5, 2, 3, 4, 5]
+TICKS_Y = [0.4, 0.6, 0.8, 1, 1.5, 2, 3, 4, 5, 7, 10, 15, 20, 30, 50, 100]
 # На рисунке об устаревании истории кривая имеет возраст h дней, поэтому подписи другие.
 LAG_LABELS = {"hist": "только прошлая кривая", "hist_cb": "прошлая кривая + простая поправка",
               "gp": "предлагаемый метод с прошлой кривой"}
@@ -161,6 +161,10 @@ def _line(ax, x, y, meth: str, lo=None, hi=None, label: str | None = None, style
 
 
 def _log_axis(ax, lo: float, hi: float) -> None:
+    # Учитываем интервалы и выбросы на всех панелях с общей осью.
+    siblings = ax.get_shared_y_axes().get_siblings(ax)
+    lo = min([lo] + [a.dataLim.ymin * 0.93 for a in siblings if a.dataLim.ymin > 0])
+    hi = max(hi, *(a.dataLim.ymax * 1.06 for a in siblings))
     ax.set_yscale("log")
     ticks = [t for t in TICKS_Y if lo <= t <= hi]
     ax.set_yticks(ticks, [str(t).replace(".", ",") for t in ticks])
@@ -299,7 +303,7 @@ def exp_forecast(tables: Path, out: Path, asset: str) -> None:
     axes[0].set_ylabel("RMSE на сделках дня $t+h$, п.п. IV")
     axes[0].set_title("а) ошибка прогноза", loc="left")
     axes[1].set_ylabel("разность RMSE с переносом в $k$, п.п.")
-    axes[1].set_title("б) выигрыш у переноса в $k$", loc="left")
+    axes[1].set_title("б) разность с переносом в $k$", loc="left")
     axes[1].yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(6))
     for ax in axes:
         ax.set_xticks(list(pos.values()), [str(h) for h in lags])

@@ -34,7 +34,7 @@ REPAIR_METHODS = ["gp", "gp_af", "gp_afq"]   # без исправления а�
 # Второй контрольный период: лучший метод текущей доски, вчерашняя кривая, базовый и динамический методы,
 # динамический с защитой (линейное и квадратичное исправление); последний столбец — кривая биржи дня t.
 HOLDOUT2_METHODS = ["best_cb", "hist", "gp_af", "gp_dyn_af", "gp_dyn_g_af", "gp_dyn_g_afq"]
-QUOTE_NAMES = {"ssvi": "SSVI по сделкам дня $t$", "exchange": "Расчётная кривая биржи дня $t$",
+QUOTE_NAMES = {"carry": "Прогноз с переносом поправки", "ssvi": "SSVI по сделкам дня $t$", "exchange": "Расчётная кривая биржи дня $t$",
                "gp_dyn": "Предлагаемый метод по сделкам дня $t$"}
 REGIMES = {"calm": "спокойные", "normal": "обычные", "turbulent": "бурные"}
 BEST_CB_NAMES = {"cb_quad": "квадратичная улыбка", "cb_svi": "SVI", "cb_ssvi": "SSVI"}
@@ -59,7 +59,7 @@ def ascii_key(label) -> str:
 
 
 def signed(x: float, digits: int = 2) -> str:
-    return ("\\ensuremath{-}" if x < 0 else "") + _num(abs(x), digits)
+    return ("\\ensuremath{-}" if round(float(x), digits) < 0 else "") + _num(abs(x), digits)
 
 
 def _pick(t: pd.DataFrame, scheme: str, m) -> pd.DataFrame:
@@ -106,6 +106,7 @@ def _forecast_numbers(out: dict, tables: Path, tag: str, prefix: str = "") -> No
     """Ошибка прогноза по горизонтам: ``fc/метод/h`` и разности ``fcdiff/a/b/h`` с интервалами ``fcci``."""
     for row in pd.read_csv(tables / f"exp_forecast_{tag}.csv").itertuples():
         out[f"{prefix}fc/{row.method}/{row.h}"] = _num(row.rmse)
+        out[f"{prefix}fcmae/{row.method}/{row.h}"] = _num(row.mae)
     for row in pd.read_csv(tables / f"exp_forecast_diff_{tag}.csv").itertuples():
         out[f"{prefix}fcdiff/{row.a}/{row.b}/{row.h}"] = signed(row.diff)
         out[f"{prefix}fcci/{row.a}/{row.b}/{row.h}"] = f"[{signed(row.lo)};\\ {signed(row.hi)}]"
@@ -122,7 +123,7 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
             out[f"info/{part}_period"] = f"{a}\\,--\\,{b}"
     out["info/points_per_day"] = _num(info["points_per_day_median"], 0)
     out["info/series_per_day"] = _num(info["series_per_day_median"], 0)
-    out["info/gross_removed"] = _num(info["gross_removed"], 0)
+    out["info/volume_mismatches"] = _num(info["volume_mismatches"], 0)
     for name, prefix in (("series_gap", "gap"), ("series_gap_dyn", "gap_dyn")):
         gap = info.get(name)
         if gap:
@@ -205,7 +206,12 @@ def numbers(tables: Path, asset: str) -> dict[str, str]:
             for col in ("butterfly_days", "calendar_days", "any_days"):
                 out[f"arb/{col}/{base}"] = _num(100 * row[col], 0)
             out[f"arb/repair_mean/{base}"] = _num(row["repair_mean_vp"], 3)
+            for col in ("left_after", "left_dense"):
+                out[f"arb/{col}/{base}"] = _num(row[col] * row["days"], 0)
+            for col in ("same_pairs", "same_bad", "cross_pairs", "cross_bad"):
+                out[f"arb/{col}/{base}"] = _num(row[col], 0)
             if row["scenario"] == "sparse":
+                out[f"arb/rmse_zone/{base}"] = _num(row["rmse_zone"])
                 out[f"arb/rmse_before/{base}"] = _num(row["rmse_before"])
                 out[f"arb/rmse_after/{base}"] = _num(row["rmse_after"])
                 out[f"arb/zone_share/{base}"] = _num(100 * row["zone_share"], 0)
@@ -419,6 +425,32 @@ def tab_holdout2(tables: Path, asset: str) -> list[str]:
                         lambda v, scheme, m: [*_best_bold([v[k] for k in HOLDOUT2_METHODS]), _num(v["moex_today"])])
 
 
+def tab_sensitivity(tables: Path, asset: str) -> list[str]:
+    d = pd.read_csv(tables / f"exp_sensitivity_{asset}.csv")
+    d = d[(d["part"] == "test") & (d["scheme"] == "random") & (d["method"] == "gp_af")]
+    lines = []
+    for m, g in d.groupby("mask"):
+        by = g.set_index("subset")
+        vals = [str(int(m * 100))]
+        for name in ("all", "within_gap"):
+            r = by.loc[name]
+            vals += [_num(r.rmse), signed(r.rmse_minus_ssvi), _num(r.mae), signed(r.mae_minus_ssvi)]
+        lines.append(_row(vals))
+    return lines
+
+
+def tab_forecast_checks(tables: Path, asset: str) -> list[str]:
+    d = pd.read_csv(tables / f"exp_forecast_constraints_{asset}.csv")
+    lines = []
+    for h, g in d.groupby("h"):
+        by = g.set_index("method")
+        vals = [str(h), str(int(by.days.iloc[0]))]
+        for name in ("fc_x", "fc_carry"):
+            vals += [str(int(by.loc[name, col])) for col in ("butterfly", "calendar", "any_days")]
+        lines.append(_row(vals))
+    return lines
+
+
 def tab_quotes(tables: Path, asset: str) -> list[str]:
     t = pd.read_csv(tables / f"exp_quotes_{asset}.csv").set_index(["subset", "method"])
     return [_row([name, *[c for s in ("all", "narrow")
@@ -491,6 +523,10 @@ def write(tables: Path, out: Path, asset: str, extra_assets: list[str]) -> None:
                  "calibration": tab_calibration(tables, a), "params": tab_params(tables, a)}
         if (tables / f"exp_arbitrage_{a}.csv").exists():
             files["arbitrage"] = tab_arbitrage(tables, a)
+        if (tables / f"exp_sensitivity_{a}.csv").exists():
+            files["sensitivity"] = tab_sensitivity(tables, a)
+        if (tables / f"exp_forecast_constraints_{a}.csv").exists():
+            files["forecast_checks"] = tab_forecast_checks(tables, a)
         if (tables / f"exp_forecast_{a}.csv").exists():
             files.update(forecast=tab_forecast(tables, a), dyn=tab_dyn(tables, a), neural=tab_neural(tables, a))
         if "gp_afq" in set(pd.read_csv(tables / f"exp_rmse_{a}.csv", usecols=["method"])["method"]):

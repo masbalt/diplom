@@ -38,7 +38,7 @@ STAGES = ["data", "sync", "pilot", "experiment", "figures"]
 # summary — пересчёт сводных таблиц RMSE и разностей по сохранённым результатам (методы не пересчитываются);
 # quotes — проверка по срезам заявок с параметрами, сохранёнными прошлым расчётом (срезы копятся каждый день).
 EXTRA_STAGES = ["forecast", "summary", "quotes"]
-PARAMS = ["T_MIN_DAYS", "T_MAX_DAYS", "X_MAX", "GROSS_ERROR", "MIN_POINTS_PER_DAY", "MASKS", "SEEDS",
+PARAMS = ["T_MIN_DAYS", "T_MAX_DAYS", "X_MAX", "REFERENCE_GAP", "MIN_POINTS_PER_DAY", "MASKS", "SEEDS",
           "WINGS_Z", "RIDGE", "NOISE", "TAU_LEVEL", "TAU_SLOPE", "TAU_SERIES", "N_BOOT"]
 EXP_PARAMS = ["TRAIN_RANGE", "TEST_RANGE", "FAR_KEEP", "TOPN", "SSVI_RIDGE", "SSVI_FSCALE", "LAGS", "LAG_MASKS",
               "LAG_SEEDS", "ARB_Z_MAX", "ARB_STEP", "ARB_TICKS", "ARB_MASK", "ARB_IV_MIN", "ARB_IV_MAX",
@@ -86,7 +86,7 @@ def main() -> None:
         sync = pd.read_csv(cfg.DATA_DIR / "processed" / f"{sync_name}.csv.gz", parse_dates=["date", "expiry"])
         obs, res = pilot.run(board, sync, start, end, params, cfg.WORKERS_CPU)
         info = pilot.save(obs, res, tag, start, end, params, cfg.DATA_DIR, tables, tex)
-        print(json.dumps({k: info[k] for k in ["period", "days", "points", "gross_removed"]}, ensure_ascii=False))
+        print(json.dumps({k: info[k] for k in ["period", "days", "points", "volume_mismatches"]}, ensure_ascii=False))
         print(pd.read_csv(tables / f"pilot_curve_{tag}.csv").query("method in ['best_cb', 'hist', 'hist_cb']")
               .round(3).to_string(index=False))
     if {"experiment", "forecast"} & set(args.stages) and not args.quick:
@@ -100,6 +100,8 @@ def main() -> None:
                                           forecast.calendar(board), p, cfg.WORKERS_CPU, guarded, long)
         forecast.save(fc, fc_models, asset, p, cfg.DATA_DIR, tables,
                       guard=(removed, forecast.guard_effect(obs, removed, context[1])))
+        experiment.forecast_constraints(obs, context, p, fc_models).to_csv(
+            tables / f"exp_forecast_constraints_{asset}.csv", index=False)
         print(f"forecast done in {time.time() - t0:.0f} s: phi =", {h: round(v, 3) for h, v in fc_models["phi"].items()})
     if "experiment" in args.stages and not args.quick:
         models = {**experiment.train(obs, p, cfg.WORKERS_CPU), "fc": fc_models}

@@ -2,17 +2,17 @@
   "asset": "Si",
   "series_gap": {
     "mask": 0.3,
-    "total": 1262,
-    "worst": 20,
-    "hist_rmse": 5.635156269826954,
-    "hist_rmse_rest": 1.2142985120065704
+    "total": 1269,
+    "worst": 0,
+    "hist_rmse": null,
+    "hist_rmse_rest": 1.4299611299614554
   },
   "series_gap_dyn": {
     "mask": 0.3,
-    "total": 1262,
-    "worst": 16,
-    "hist_rmse": 6.211314937550346,
-    "hist_rmse_rest": 1.228932158103951
+    "total": 1269,
+    "worst": 0,
+    "hist_rmse": null,
+    "hist_rmse_rest": 1.4299611299614554
   },
   "train_period": "2024-10-02..2025-09-30",
   "test_period": "2025-10-01..2026-09-30",
@@ -22,18 +22,18 @@
   "test_days": 254,
   "holdout_days": 29,
   "holdout2_days": 21,
-  "train_points": 22385,
-  "test_points": 21217,
-  "holdout_points": 2382,
-  "holdout2_points": 1308,
-  "points_per_day_median": 83.0,
+  "train_points": 22337,
+  "test_points": 21843,
+  "holdout_points": 2532,
+  "holdout2_points": 1384,
+  "points_per_day_median": 86.0,
   "series_per_day_median": 5.0,
-  "gross_removed": 294,
+  "volume_mismatches": 161,
   "params": {
     "T_MIN_DAYS": 3,
     "T_MAX_DAYS": 180,
     "X_MAX": 0.6,
-    "GROSS_ERROR": 0.05,
+    "REFERENCE_GAP": 0.05,
     "MIN_POINTS_PER_DAY": 4,
     "MASKS": [
       0.1,

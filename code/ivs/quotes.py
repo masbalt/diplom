@@ -23,8 +23,8 @@ import numpy as np
 import pandas as pd
 
 from . import black76, forecast, gp, ssvi
+from .intraday import day_available_at, expiry_at
 
-EXPIRY_TIME = pd.Timedelta(hours=18, minutes=50)   # вечерний клиринг: конец торгового дня и момент экспирации
 YEAR = pd.Timedelta(days=365)
 METHODS = ["exchange", "ssvi", "carry", "gp_dyn"]
 
@@ -37,7 +37,7 @@ def load_snapshot(path: Path, p: dict) -> pd.DataFrame:
     F = 0.5 * (d["UND_BID"] + d["UND_OFFER"]).to_numpy(float)
     K = d["STRIKE"].to_numpy(float)
     expiry = pd.to_datetime(d["LASTTRADEDATE"])
-    T = ((expiry + EXPIRY_TIME - ts) / YEAR).to_numpy(float)
+    T = ((expiry.map(expiry_at) - ts) / YEAR).to_numpy(float)
     call = (d["OPTIONTYPE"] == "C").to_numpy()
     q = pd.DataFrame({"time": ts, "expiry": expiry.to_numpy(), "strike": K, "T": T, "k": np.log(K / F),
                       "bid": black76.implied_vol(d["BID"].to_numpy(float), F, K, T, call),
@@ -52,7 +52,7 @@ def load_snapshot(path: Path, p: dict) -> pd.DataFrame:
 
 def surfaces(q: pd.DataFrame, t, obs_t: pd.DataFrame, context: tuple, vis_prev, p: dict, models: dict) -> pd.DataFrame:
     """IV методов в точках заявок ``q``; все методы используют только данные не позже дня ``t``."""
-    smiles, prev, _ = context
+    smiles, prev, *_ = context
     sm, fc = smiles[t], models["fc"]
     q = q.copy()
     q["exchange"], q["carry"] = forecast.dyn_prior(q, sm, obs_t, fc["resid"], fc["phi"][1])
@@ -80,12 +80,12 @@ def summary(q: pd.DataFrame, max_spread: float) -> pd.DataFrame:
 
 def run(obs: pd.DataFrame, context: tuple, p: dict, models: dict, live_dir: Path, asset: str, tables_dir: Path):
     """Проверка по всем срезам из ``live_dir``. Пишет ``exp_quotes_{asset}.csv`` или ничего, если срезов нет."""
-    smiles, prev, _ = context
+    smiles, prev, *_ = context
     by_day = dict(tuple(obs.groupby("date")))
     parts = []
     for path in sorted(Path(live_dir).glob("*.csv.gz")):
         q = load_snapshot(path, p)
-        done = [d for d in smiles if d + EXPIRY_TIME <= q["time"].iloc[0]] if len(q) else []
+        done = [d for d in smiles if day_available_at(d) <= q["time"].iloc[0]] if len(q) else []
         t = max(done) if done else None
         if t is not None and t in by_day and t in prev:
             parts.append(surfaces(q, t, by_day[t], context, by_day.get(prev[t]), p, models).assign(day=t))

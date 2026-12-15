@@ -8,9 +8,9 @@
       полной дисперсии w = iv^2 T).
 
 Все условия записаны в единицах цены, поэтому допуск один — доля шага цены опциона.
-Нарушение меньше допуска арбитражем не считается: на нём нельзя заработать.
+Для разных фьючерсов календарное условие служит модельным ограничением формы.
 
-Все условия линейны по c. Ближайшая безарбитражная поверхность ищется одним из двух способов:
+Все условия линейны по c. Поверхность с выполненными ограничениями в узлах ищется одним из двух способов:
 
     * ``lp`` — линейное программирование: минимизируется сумма |c - c0| / vega, то есть примерно
       сумма модулей поправок IV (как в Cohen, Reisinger, Wang, 2020). Такая задача сдвигает в каждом
@@ -110,8 +110,20 @@ def violations(grid: pd.DataFrame, iv: np.ndarray, tol: float) -> dict:
     """Доли нарушенных условий «бабочка» и «календарь» на сетке; ``tol`` — допуск в единицах c."""
     A, lb, cal = constraints(grid)
     c, _ = call_price(grid["k"], iv, grid["T"])
+    if not np.isfinite(c).all() or np.any(np.asarray(iv) <= 0):
+        raise ValueError("Для проверки ограничений требуются конечные цены и положительная IV")
     bad = (A @ c - lb) < -tol
+    pair = {}
+    if "underlying" in grid:
+        # Строки календаря содержат ровно два узла разных сроков.
+        u = grid["underlying"].to_numpy()
+        left, right = A[cal].indices.reshape(-1, 2).T
+        same = u[left] == u[right]
+        for label, select in (("same", same), ("cross", ~same)):
+            pair[label + "_pairs"] = int(select.sum())
+            pair[label + "_bad"] = int(bad[cal][select].sum())
     return {
+        **pair,
         "butterfly_share": float(bad[~cal].mean()),
         "calendar_share": float(bad[cal].mean()) if cal.any() else 0.0,
         "butterfly_any": bool(bad[~cal].any()),
@@ -137,7 +149,7 @@ def _ldp(G: np.ndarray, h: np.ndarray) -> np.ndarray | None:
 
 
 def repair(grid: pd.DataFrame, iv: np.ndarray, weight: np.ndarray | None = None, method: str = "lp") -> np.ndarray:
-    """Ближайшая безарбитражная поверхность на сетке: IV в узлах после исправления.
+    """Поверхность с выполненными ограничениями в узлах на сетке: IV в узлах после исправления.
 
     ``weight`` — относительная цена сдвига узла (по умолчанию одинаковая для всех узлов);
     ``method`` — ``lp`` (сумма модулей сдвигов) или ``qp`` (сумма квадратов, см. описание модуля).
@@ -155,11 +167,21 @@ def repair(grid: pd.DataFrame, iv: np.ndarray, weight: np.ndarray | None = None,
     intrinsic = np.maximum(1.0 - np.exp(k), 0.0)
     if method == "qp":
         d = w / np.median(w) * np.ones(n)
-        G0 = np.vstack([A.toarray(), np.eye(n), -np.eye(n)])
-        h0 = np.concatenate([lb, intrinsic, -np.ones(n)])
-        y = _ldp(G0 / d[None, :], h0 - G0 @ c0)   # y = d (c - c0)
-        if y is not None:
-            return _to_iv(iv, k, T, c0, c0 + y / d)
+        G = vstack([A, eye(n), -eye(n)], format="csr")
+        h = np.concatenate([lb, intrinsic, -np.ones(n)]) - G @ c0
+        # Минимум на части ограничений оптимален и для полной задачи, если он допустим.
+        # Добавляем все нарушенные строки до проверки полной системы или перехода к LP.
+        active = h > 0
+        for _ in range(30):
+            y = _ldp(G[active].toarray() / d[None, :], h[active])
+            if y is None:
+                break
+            violated = G @ (y / d) < h - 1e-10
+            if not violated.any():
+                return _to_iv(iv, k, T, c0, c0 + y / d)
+            if not (violated & ~active).any():
+                break
+            active |= violated
     W = eye(n, format="csr").multiply(w[:, None]).tocsr()
     I = eye(n, format="csr")
     A_ub = vstack([hstack([-A, coo_matrix((A.shape[0], n))]), hstack([W, -I]), hstack([-W, -I])]).tocsr()
@@ -185,13 +207,52 @@ def _to_iv(iv: np.ndarray, k: np.ndarray, T: np.ndarray, c0: np.ndarray, c: np.n
     return out
 
 
-def shift_points(grid: pd.DataFrame, d_iv: np.ndarray, pts: pd.DataFrame) -> np.ndarray:
-    """Поправка IV в точках ``pts`` (expiry, k): линейная интерполяция по k внутри серии,
-    ноль за пределами узлов серии."""
-    out = np.zeros(len(pts))
-    d = pd.Series(d_iv, index=grid.index)
-    for e, g in pts.groupby("expiry", sort=False):
-        nodes = grid[grid["expiry"] == e]
-        if len(nodes):
-            out[pts.index.get_indexer(g.index)] = np.interp(g["k"], nodes["k"], d[nodes.index], left=0.0, right=0.0)
-    return out
+class PriceInterpolator:
+    """Линейная интерполяция C/F по K/F. За краем серии сохраняется исходная оценка IV."""
+
+    def __init__(self, grid: pd.DataFrame, pts: pd.DataFrame):
+        self.k, self.T = grid["k"].to_numpy(), grid["T"].to_numpy()
+        self.q = pts["k"].to_numpy()
+        self.inside = np.zeros(len(pts), dtype=bool)
+        self.lo = np.zeros(len(pts), dtype=int)
+        self.hi = np.zeros(len(pts), dtype=int)
+        groups = grid.groupby("expiry", sort=False).indices
+        for expiry, idx in pts.groupby("expiry", sort=False).indices.items():
+            if expiry not in groups:
+                continue
+            nodes = groups[expiry]
+            k = self.k[nodes]
+            self.inside[idx] = (self.q[idx] >= k[0]) & (self.q[idx] <= k[-1])
+            j = np.searchsorted(k, self.q[idx]).clip(1, len(k) - 1)
+            self.lo[idx], self.hi[idx] = nodes[j - 1], nodes[j]
+        self.lo, self.hi = self.lo[self.inside], self.hi[self.inside]
+        self.q = self.q[self.inside]
+        m0 = np.exp(self.k[self.lo])
+        self.weight = (np.exp(self.q) - m0) / (np.exp(self.k[self.hi]) - m0)
+
+    def __call__(self, fixed: np.ndarray, raw: np.ndarray) -> np.ndarray:
+        # У Series преобразование через __array__ может вернуть представление столбца.
+        out = np.asarray(raw, dtype=float).copy()
+        if not self.inside.any():
+            return out
+        c, _ = call_price(self.k, fixed, self.T)
+        price = c[self.lo] + self.weight * (c[self.hi] - c[self.lo])
+        m = np.exp(self.q)
+        otm = np.where(self.q >= 0, price, price + m - 1)
+        iv = black76.implied_vol(otm, 1.0, m, self.T[self.lo], self.q >= 0, n_iter=48)
+        iv = np.where(np.isfinite(iv), iv, IV_FLOOR)
+        # В самих узлах исключаем потери точности при почти нулевой веге.
+        iv = np.where(self.weight == 0, fixed[self.lo], np.where(self.weight == 1, fixed[self.hi], iv))
+        out[self.inside] = iv
+        return out
+
+
+def refined_grid(grid: pd.DataFrame) -> pd.DataFrame:
+    """Исходные узлы и середины по k. Повторного решения задачи на этой сетке нет."""
+    nodes = grid.assign(j=2 * grid["j"])
+    nxt = nodes.groupby("expiry")["k"].shift(-1)
+    mid = nodes[nxt.notna()].copy()
+    mid["j"] += 1
+    mid["k"] = (mid["k"] + nxt.loc[mid.index]) / 2
+    mid["x"] = mid["k"] / mid["sqrtT"]
+    return pd.concat([nodes, mid]).sort_values(["T", "j"]).reset_index(drop=True)
