@@ -28,13 +28,11 @@
 
 \begin{document}
 
-\begin{frame}[t]{Как вчерашняя кривая помогает восстановить волатильность}
+\begin{frame}[t]{Что даёт вчерашняя кривая, когда сделок мало?}
 
 \vspace{-0.6em}
 {\scriptsize
-Пилот: опционы на фьючерс \PilotAsset{} (MOEX),
-\PilotDays{} торговых дней, всего \PilotTrades{} контракто-дня.
-Скрытые сделки восстанавливаются по оставшимся наблюдениям.
+За \PilotDays{} торговых дня по опционам на \PilotAsset{} получили \PilotTrades{} наблюдения. Одна точка объединяет сделки по одному опциону за день. Часть точек скрываем и сравниваем оценки IV с известными значениями.
 }
 
 \vspace{0.3em}
@@ -52,28 +50,24 @@
   \begin{column}{0.32\textwidth}
     \scriptsize
 
-    \textbf{Результат пилота}
-    \begin{itemize}\setlength{\itemsep}{0pt}
-
-      \item Скрыто \PilotMaskHigh\,\% сделок:
-      \PilotCbHigh{} $\rightarrow$
-      \textbf{\PilotHistCbHigh{} п.п.}
-
-      \item Только вчерашняя кривая:
-      \PilotHistHigh{} п.п.
-
-      \item Скрыто \PilotMaskLow\,\%:
-      \PilotCbLow{} и \PilotHistCbLow{} п.п.
-      Интервал разности \PilotDiffLowCI{}.
-
-    \end{itemize}
+    \textbf{Ошибка восстановления IV}
 
     \medskip
-    $m$ --- доля скрытых точек.\\
-    $S_{t-1}$ --- вчерашняя кривая биржи.
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{@{}lrr@{}}
+      \hline
+      Скрыто & \PilotMaskLow\,\% & \PilotMaskHigh\,\%\\
+      \hline
+      Без истории & \PilotCbLow & \PilotCbHigh\\
+      Кривая с поправкой & \PilotHistCbLow & \PilotHistCbHigh\\
+      \hline
+    \end{tabular}
 
     \medskip
-    RMSE измерена в п.п. IV. Полосы показывают 95\,\% интервалы по дням.
+    При \PilotMaskHigh\,\% пропусков у вчерашней кривой без поправки ошибка ещё ниже "--- \textbf{\PilotHistHigh{}~п.п.}
+
+    \medskip
+    Полосы на графике показывают 95\,\%-е интервалы для RMSE.
   \end{column}
 
 \end{columns}
@@ -81,8 +75,8 @@
 \vspace{-0.4em}
 \begin{block}{}
   \scriptsize
-  В пилоте сравниваются простая поправка к вчерашней кривой и лучший из двух методов текущего дня (квадратичная улыбка и SVI).
-  В основном опыте добавлены SSVI, гауссовский процесс, нейросеть и проверка ограничений формы цен.
+  Без истории выбираем лучший из двух методов по сделкам дня (квадратичная улыбка и SVI).
+  При \PilotMaskLow\,\% пропусков его ошибка почти совпадает с ошибкой кривой с поправкой. Интервал разности равен \PilotDiffLowCI{}~п.п.
 \end{block}
 
 \end{frame}

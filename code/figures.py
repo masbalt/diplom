@@ -19,10 +19,10 @@ INK, INK_2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a"]  # синий, оранжевый, бирюзовый — фиксированный порядок
 
 LABELS = {
-    "hist": "только история (вчерашняя кривая)",
-    "cb_quad": "только текущая доска: квадратичная улыбка",
-    "cb_svi": "только текущая доска: SVI",
-    "hist_cb": "история + текущая доска",
+    "hist": "вчерашняя кривая",
+    "cb_quad": "квадратичная улыбка по сделкам дня",
+    "cb_svi": "SVI по сделкам дня",
+    "hist_cb": "вчерашняя кривая с простой поправкой",
     "moex_today": "кривая MOEX дня D (справочно)",
 }
 
@@ -89,8 +89,8 @@ def pilot_main(tables: Path, out: Path, asset: str) -> None:
     ax.tick_params(labelsize=7.5)
     ax.set_xlim(4, 100)
     ax.set_ylim(0, None)
-    ax.set_xlabel("доля скрытых сделок дня $m$ (снизу — видимых сделок в день)", fontsize=8)
-    ax.set_ylabel("RMSE в скрытых сделках, п.п. IV", fontsize=8)
+    ax.set_xlabel("доля скрытых точек $m$ и медиана числа видимых точек за день", fontsize=8)
+    ax.set_ylabel("RMSE в скрытых точках, п.п. IV", fontsize=8)
     ax.legend(loc="upper left", fontsize=7, handlelength=2.0, borderaxespad=0.2)
     fig.tight_layout(pad=0.3)
     save(fig, out, f"oslide_pilot_{asset}")
@@ -106,9 +106,9 @@ def pilot_all_methods(tables: Path, out: Path, asset: str) -> None:
         d = c[c["method"] == meth].sort_values("mask")
         ax.plot(100 * d["mask"], d["rmse"], color=color, ls=ls, marker=None if ls == ":" else "o", ms=4,
                 lw=1.2 if ls != "-" else 1.6, label=LABELS[meth])
-    ax.set_xlabel("доля скрытых сделок дня, %")
+    ax.set_xlabel("доля скрытых точек, %")
     ax.set_ylabel("RMSE в скрытых точках, п.п. IV")
-    ax.set_title(f"{asset}: восстановление скрытых сделок", color=INK)
+    ax.set_title(f"Восстановление волатильности на {asset}", color=INK)
     ax.legend(fontsize=7)
     fig.tight_layout()
     save(fig, out, f"pilot_masking_{asset}")
@@ -126,18 +126,18 @@ def pilot_figures(tables: Path, out: Path, asset: str) -> None:
 EXP_STYLE = {
     "gp_af": ("#2a78d6", "-", "o", "предлагаемый метод"),
     "gp": ("#2a78d6", "-", "o", "предлагаемый метод"),
-    "cb_ssvi": ("#eb6834", "-", "s", "только текущие сделки: SSVI"),
+    "cb_ssvi": ("#eb6834", "-", "s", "SSVI по сделкам дня"),
     "hist": ("#1baf7a", "-", "^", "только вчерашняя кривая"),
     "hist_cb": ("#eda100", "-", "D", "вчерашняя кривая + простая поправка"),
-    "cb_quad": ("#e87ba4", "-", "v", "только текущие сделки: квадратичная улыбка"),
-    "gp_cb": ("#2a78d6", "--", None, "предлагаемый метод без вчерашней кривой"),
+    "cb_quad": ("#e87ba4", "-", "v", "квадратичная улыбка по сделкам дня"),
+    "gp_cb": ("#2a78d6", "--", None, "гауссовский процесс без кривой"),
     "moex_today": (INK_2, ":", None, "кривая биржи дня $t$ (справочно)"),
 }
 EXP_LINES = ["cb_quad", "cb_ssvi", "hist", "hist_cb", "gp_af", "moex_today"]
 TICKS_Y = [0.4, 0.6, 0.8, 1, 1.5, 2, 3, 4, 5, 7, 10, 15, 20, 30, 50, 100]
 # На рисунке об устаревании истории кривая имеет возраст h дней, поэтому подписи другие.
-LAG_LABELS = {"hist": "только прошлая кривая", "hist_cb": "прошлая кривая + простая поправка",
-              "gp": "предлагаемый метод с прошлой кривой"}
+LAG_LABELS = {"hist": "расчётная кривая", "hist_cb": "кривая с простой поправкой",
+              "gp": "кривая с поправкой гауссовского процесса"}
 
 
 # Прогноз на h дней. Цвета: вчерашняя кривая в координате k — тот же, что на остальных рисунках;
@@ -146,9 +146,9 @@ LAG_LABELS = {"hist": "только прошлая кривая", "hist_cb": "п
 FC_STYLE = {
     "fc_strike": (INK_2, ":", None, "кривая дня $t$ при том же страйке"),
     "fc_k": ("#1baf7a", "-", "^", "кривая дня $t$ при той же денежности $k$"),
-    "fc_x": ("#008300", "-", "s", r"кривая дня $t$ при той же $x=k/\sqrt{T}$"),
+    "fc_x": ("#008300", "-", "s", r"кривая дня $t$ при том же $x=k/\sqrt{T}$"),
     "fc_ar": ("#e34948", "-", "D", "перенос в $x$ + авторегрессия факторов"),
-    "fc_carry": ("#2a78d6", "-", "o", "перенос в $x$ + перенос поправки"),
+    "fc_carry": ("#2a78d6", "-", "o", "перенос в $x$ с поправкой по сделкам"),
 }
 
 
@@ -187,14 +187,14 @@ def exp_main(tables: Path, out: Path, asset: str) -> None:
             _line(ax, g["mask"].map(pos), g["rmse"], meth, g["lo"] if band else None, g["hi"] if band else None)
         if scheme == "random":
             ax.set_xticks(list(pos.values()), [f"{100 * m:.0f} %\n≈{v:.0f}" for m, v in zip(vis["mask"], vis["visible_median"])])
-            ax.set_xlabel("доля скрытых сделок дня\n(снизу — видимых сделок в день)")
-            ax.set_ylabel("RMSE в скрытых сделках, п.п. IV")
+            ax.set_xlabel("доля скрытых точек\nи медиана числа видимых точек")
+            ax.set_ylabel("RMSE в скрытых точках, п.п. IV")
             ax.set_title("а) случайное скрытие", loc="left")
         else:
             ax.set_xticks(list(pos.values()), [f"{m:.0f}" for m in vis["mask"]])
             ax.invert_xaxis()
-            ax.set_xlabel("видно $N$ самых торгуемых\nконтрактов дня")
-            ax.set_title("б) видны только самые торгуемые", loc="left")
+            ax.set_xlabel("число видимых контрактов")
+            ax.set_title("б) самые торгуемые контракты", loc="left")
         ax.tick_params(labelsize=8)
     _log_axis(axes[0], 0.7, 4.2)
     h, l = axes[0].get_legend_handles_labels()
@@ -205,7 +205,7 @@ def exp_main(tables: Path, out: Path, asset: str) -> None:
 
 def exp_breakdowns(tables: Path, out: Path, asset: str) -> None:
     """Ошибка по числу видимых сделок в той же серии, по сроку и по денежности."""
-    spec = [("visible", "видимых сделок\nв той же серии", "а) видно сделок серии"),
+    spec = [("visible", "число видимых точек\nв серии", "а) видимые точки"),
             ("T", "дней до экспирации", "б) срок серии"),
             ("z", r"денежность $|z|$", "в) денежность")]
     fig, axes = plt.subplots(1, 3, figsize=(5.6, 2.9), sharey=True)
@@ -242,10 +242,10 @@ def exp_lags(tables: Path, out: Path, asset: str) -> None:
             color, ls, _, name = EXP_STYLE[meth]
             ax.axhline(d[d["method"] == meth]["rmse"].iloc[0], color=color, ls="--", lw=1.3, label=name)
         ax.set_xticks(list(pos.values()), [str(h) for h in lags])
-        ax.set_xlabel("возраст истории, торговых дней")
-        ax.set_title(f"{letter}) скрыто {100 * m:.0f} % сделок", loc="left")
+        ax.set_xlabel("дней с расчёта кривой")
+        ax.set_title(f"{letter}) скрыто {100 * m:.0f} % точек", loc="left")
         ax.tick_params(labelsize=8)
-    axes[0].set_ylabel("RMSE в скрытых сделках, п.п. IV")
+    axes[0].set_ylabel("RMSE в скрытых точках, п.п. IV")
     _log_axis(axes[0], 0.7, 4.2)
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(h, l, loc="lower center", ncol=2, fontsize=7, handlelength=2.2, columnspacing=1.2, bbox_to_anchor=(0.5, -0.02))
@@ -267,7 +267,7 @@ def exp_example(tables: Path, out: Path, asset: str) -> None:
         for meth in ["cb_ssvi", "hist", "gp"]:
             color, ls, _, name = EXP_STYLE[meth]
             ax.plot(k, 100 * c[meth], color=color, lw=1.8, label=name)
-        for kind, face, name in [("hidden", SURFACE, "скрытые сделки"), ("visible", INK, "видимые сделки")]:
+        for kind, face, name in [("hidden", SURFACE, "скрытые точки"), ("visible", INK, "видимые точки")]:
             p = pts[(pts["kind"] == kind) & (pts["expiry"] == e)]
             ax.scatter(100 * p["k"], 100 * p["iv"], s=16, facecolor=face, edgecolor=INK, linewidth=0.8, zorder=3,
                        label=name)
@@ -300,7 +300,7 @@ def exp_forecast(tables: Path, out: Path, asset: str) -> None:
             _line(axes[1], g["h"].map(pos), g["diff"], meth, g["lo"], g["hi"], styles=FC_STYLE)
     axes[1].axhline(0.0, color=FC_STYLE["fc_k"][0], lw=2.0)   # сам перенос в k — нулевая линия
     _log_axis(axes[0], 1.1, 3.8)
-    axes[0].set_ylabel("RMSE на сделках дня $t+h$, п.п. IV")
+    axes[0].set_ylabel("RMSE прогноза на день $t+h$, п.п. IV")
     axes[0].set_title("а) ошибка прогноза", loc="left")
     axes[1].set_ylabel("разность RMSE с переносом в $k$, п.п.")
     axes[1].set_title("б) разность с переносом в $k$", loc="left")
