@@ -380,27 +380,32 @@ def arbitrage_table(arb: pd.DataFrame) -> pd.DataFrame:
 # --- пример одного дня (для рисунка) ------------------------------------------------
 
 def example_day(obs: pd.DataFrame, context: tuple, p: dict, models: dict) -> pd.DataFrame:
-    """Сделки и восстановленные кривые одного дня теста при доле скрытия EXAMPLE_MASK.
+    """Сделки и восстановленные кривые всех серий одного дня теста при доле скрытия EXAMPLE_MASK.
 
-    Строки ``kind``: visible / hidden — сделки; curve — значения методов на сетке по k.
+    Строки ``kind``: visible / hidden — сделки; curve — значения методов на сетке по k. Кривые охватывают
+    сетку проверки арбитража и все сделки серии, ``gp`` и ``gp_af`` — оценка до и после коррекции цен.
     """
-    smiles, prev, *_ = context
+    smiles, prev, _, listed = context
     date = pd.Timestamp(p["EXAMPLE_DATE"])
     day = obs[obs["date"] == date].reset_index(drop=True)
     n = len(day)
     rng = np.random.default_rng(int(date.strftime("%Y%m%d")) + 3)
     vis, hid = _split(day, rng.choice(n, int(round(p["EXAMPLE_MASK"] * n)), replace=False))
+    grid = day_grid(listed[date], smiles[prev[date]], p)
     parts = [vis.assign(kind="visible"), hid.assign(kind="hidden")]
-    for e, g in day.groupby("expiry"):
+    for e, g in grid.groupby("expiry"):
         T = float(g["T"].iloc[0])
-        k = np.linspace(g["k"].min(), g["k"].max(), 61)
+        span = pd.concat([g["k"], day.loc[day["expiry"] == e, "k"]])
+        k = np.linspace(span.min(), span.max(), 121)
         c = pd.DataFrame({"date": date, "expiry": e, "T": T, "k": k, "x": k / np.sqrt(T), "sqrtT": np.sqrt(T)})
         c["hist"] = smiles[prev[date]](e, k, T)
         parts.append(c.assign(kind="curve"))
     curves = pd.concat([d for d in parts if d["kind"].iloc[0] == "curve"], ignore_index=True)
     curves["gp"], curves["gp_sd"] = gp.predict(vis, curves, models["gp"], return_sd=True)
+    curves["gp_af"] = repaired(partial(gp.predict, P=models["gp"]), vis, curves, grid, p,
+                               gp_weight(vis, grid, models["gp"]))[1]
     curves["cb_ssvi"] = ssvi.cb_ssvi(vis, curves, p["SSVI_RIDGE"], p["SSVI_FSCALE"])
-    cols = ["kind", "date", "expiry", "T", "k", "iv", "n_candles", "hist", "gp", "gp_sd", "cb_ssvi"]
+    cols = ["kind", "date", "expiry", "T", "k", "iv", "n_candles", "hist", "gp", "gp_sd", "gp_af", "cb_ssvi"]
     return pd.concat([parts[0], parts[1], curves], ignore_index=True).reindex(columns=cols)
 
 

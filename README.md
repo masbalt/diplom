@@ -11,12 +11,8 @@
         <td> Aleksandr Sitnikov </td>
     </tr>
     <tr>
-        <td align="left"> <b> Consultant </b> </td>
-        <td> Name Surname, PhD/DSc </td>
-    </tr>
-    <tr>
         <td align="left"> <b> Advisor </b> </td>
-        <td> S.I.Gurov, PhD/DSc </td>
+        <td> S. I. Gurov, PhD </td>
     </tr>
 </table>
 
@@ -31,7 +27,7 @@
 
 We study how much historical information helps reconstruct implied volatility from sparse trades in options on USD/RUB (Si) and RTS index futures. We start from the previous exchange settlement curve and estimate a Gaussian process correction from visible trades. The corrected call prices satisfy shape constraints on a grid built from daily listings. Between nodes we interpolate normalised prices linearly in the normalised strike. Outside the grid the model returns the original estimate. Forecasts are evaluated separately without price correction.
 
-The Si test covers 21,843 contract-days over 254 trading days. The baseline model has lower RMSE than the best of a quadratic smile, SVI and SSVI in all 12 masking scenarios on Si and 11 of 12 on RTS. With 90% of Si observations hidden, RMSE is 1.87 volatility points for the model, 2.52 for SSVI and 1.98 for the previous curve alone. If only the two nearest expiries are visible, the previous curve alone is more accurate than the model (1.20 vs 1.76). One extreme trade accounts for 51.5% of the previous curve’s squared error on the full Si test. We report MAE and a separate sensitivity analysis.
+The Si test covers 21,843 contract-days over 254 trading days. The proposed method has lower RMSE than the best of a quadratic smile, SVI and SSVI in all 12 masking scenarios on Si and 11 of 12 on RTS. With 90% of Si observations hidden, RMSE is 1.87 volatility points for the method, 2.52 for SSVI and 1.98 for the previous curve alone. If only the two nearest expiries are visible, the previous curve alone is more accurate than the method (1.20 vs 1.76). One extreme trade accounts for 51.5% of the previous curve’s squared error on the full Si test. We report MAE and a separate sensitivity analysis.
 
 For one-day forecasts on Si, carrying over a correction estimated from recent trades reduces RMSE from 2.02 to 1.98 points. At five days it increases RMSE and reduces MAE. Both later periods were already known when the protocol was revised. We treat them as retrospective checks.
 
