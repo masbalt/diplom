@@ -168,10 +168,10 @@
     \includegraphics[width=0.86\textwidth]{exp_main_Si}
     \par\smallskip
     \raggedright\small
-    На тесте Si предлагаемый метод точнее квадратичной улыбки, SVI и SSVI во всех \E{Si/nbetter/gp_af/best_cb} сценариях и точнее вчерашней кривой в \E{Si/nbetter/gp_af/hist} из 12. При 90\,\% пропусков RMSE равна \E{Si/rmse/gp_af/random/0.9}~п.п. против \E{Si/rmse/cb_ssvi/random/0.9}~п.п. у SSVI и \E{Si/rmse/hist/random/0.9}~п.п. у кривой.
+    На тесте Si предлагаемый метод точнее квадратичной улыбки, SVI и SSVI во всех \E{Si/nbetter/gp_af/best_cb} сценариях и точнее вчерашней кривой в \E{Si/nbetter/gp_af/hist} из 12. При 90\,\% пропусков RMSE равна \E{Si/rmse/gp_af/random/0.9}~п.п. против \E{Si/rmse/cb_ssvi/random/0.9}~п.п. у SSVI и \E{Si/rmse/hist/random/0.9}~п.п. у кривой, а медианная ошибка цены опциона \E{Si/price/gp_af/random/0.9}\,\% против \E{Si/price/cb_ssvi/random/0.9}\,\% у SSVI.
 \end{frame}
 
-\begin{frame}{Роль вчерашней кривой}
+\begin{frame}{Точность при малом числе сделок}
     \begin{columns}
     \begin{column}{0.5\textwidth}
         \centering
@@ -179,7 +179,7 @@
     \end{column}
     \begin{column}{0.48\textwidth}
         \small
-        По одной-двум точкам форму улыбки не определить, её задаёт вчерашняя кривая. Ошибка метода здесь вдвое меньше, чем у квадратичной улыбки.
+        Когда в серии видны одна-две точки, ошибка метода вдвое меньше, чем у квадратичной улыбки: \E{Si/by_visible/gp_af/1-2} против \E{Si/by_visible/cb_quad/1-2}~п.п.
         \medskip
 
         Если скрыта целая серия или видны только две ближние, точнее сама кривая без поправки. RMSE на Si, п.п.
@@ -233,7 +233,7 @@
     \begin{enumerate}[1)]
         \item Предложен метод восстановления поверхности IV. Вчерашняя кривая биржи уточняется по сделкам дня гауссовским процессом, затем цены корректируются линейным программированием.
         \medskip
-        \item На тесте Si метод точнее квадратичной улыбки, SVI и SSVI во всех 12 сценариях. При 90\,\% пропусков RMSE равна \E{Si/rmse/gp_af/random/0.9}~п.п. против \E{Si/rmse/cb_ssvi/random/0.9}~п.п. у SSVI.
+        \item На тесте Si метод точнее квадратичной улыбки, SVI и SSVI во всех 12 сценариях. При 90\,\% пропусков RMSE равна \E{Si/rmse/gp_af/random/0.9}~п.п. против \E{Si/rmse/cb_ssvi/random/0.9}~п.п. у SSVI. Чем меньше сделок, тем больше выигрыш в цене опциона: при 90\,\% пропусков её ошибка \E{Si/price/gp_af/random/0.9}\,\% против \E{Si/price/cb_ssvi/random/0.9}\,\% у SSVI.
         \medskip
         \item После коррекции цен на сетке нет статического арбитража.
         \medskip
