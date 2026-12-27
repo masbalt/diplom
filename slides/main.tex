@@ -12,13 +12,12 @@
 \usepackage{booktabs}
 \usepackage{csquotes}
 \usepackage{amssymb,amsfonts,amsmath}
-\usepackage{appendixnumberbeamer}  % дополнительные слайды не входят в общее число
 
-\usecolortheme{beaver}
+\usetheme{Madrid}
 \usefonttheme[onlymath]{serif}  % математика тем же шрифтом, что в статье
 \setbeamertemplate{navigation symbols}{}
-\setbeamertemplate{footline}[frame number]
-\setbeamertemplate{blocks}[rounded=true,shadow=true]
+\setbeamertemplate{footline}[frame number]  % без цветной полосы внизу, только номер слайда
+\setbeamertemplate{enumerate items}[default]  % в кружках темы номера не видны
 \setbeamersize{text margin left=0.5cm,text margin right=0.5cm}
 \setbeamerfont{author}{size=\normalsize}
 \setbeamerfont{institute}{size=\normalsize}
@@ -26,21 +25,18 @@
 
 % Числа основного эксперимента: генерируются командой python code/main.py
 \input{../paper/generated/exp_numbers.tex}
-\makeatletter
-\newcommand{\tablerows}[1]{\@@input ../paper/generated/#1 }
-\makeatother
 
 \title[Разреженная поверхность волатильности]{Восстановление и краткосрочное прогнозирование безарбитражной поверхности подразумеваемой волатильности на разреженном рынке опционов с учётом временной динамики и взаимосвязей между контрактами}
-\author{
-    Александр Ситников\\[4pt]
-    {\small Научный руководитель: к.\,ф.-м.\,н., доцент кафедры ММП С.\,И.~Гуров}
+\author[Ситников А.\,В.]{
+    Ситников А.\,В., студент 4-го курса\\[4pt]
+    {\small Научный руководитель: к.\,ф.-м.\,н., доцент кафедры ММП Гуров С.\,И.}
 }
-\institute{
-    МГУ имени М.\,В.~Ломоносова
+\institute[ВМК МГУ]{
+    Московский государственный университет имени М.\,В.~Ломоносова\\[2pt]
+    Факультет вычислительной математики и кибернетики
 }
-\date{2026}
+\date{Москва, 2026}
 
-\DeclareMathOperator*{\argmin}{arg\,min}
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
 \newcommand{\Ovis}{\mathcal{O}_t^{\mathrm{vis}}}
 \newcommand{\Ohid}{\mathcal{O}_t^{\mathrm{hid}}}
@@ -55,7 +51,7 @@
 
 
 \begin{frame}{Поверхность волатильности на разреженном рынке}
-    \vspace{-4pt}
+    \small
     Чем сильнее, по мнению рынка, будет колебаться цена фьючерса, тем дороже опцион. Поэтому по цене сделки можно вычислить ожидаемую волатильность. Её называют подразумеваемой (IV). Зная её для всех страйков и сроков, можно оценить любой опцион, даже если сделок по нему не было.
     \begin{block}{Проблема}
         Сделки проходят лишь по части страйков и сроков. Модели SVI и SSVI используют сделки только одного дня. Когда их мало, крайние страйки и сроки без сделок оценить почти не по чему.
@@ -72,7 +68,7 @@
     \small
     Точки "--- IV по сделкам дня, линия "--- вчерашняя расчётная кривая биржи $S_{t-1}$. Кривая есть для всех страйков, сделки "--- лишь для части.
     \begin{center}
-        \includegraphics[width=0.92\textwidth]{exp_day_Si}
+        \includegraphics[width=0.86\textwidth]{exp_day_Si}
     \end{center}
     \vspace{-4pt}
     {\footnotesize Опционы на фьючерс Si, 14.04.2026, всего 93 наблюдения. В серии со сроком 93 дня наблюдений нет.}
@@ -80,7 +76,7 @@
 
 \begin{frame}{Постановка задачи}
     \small
-    Наблюдения дня $\mathcal{O}_t=\{(e_i,k_i,\sigma_i,n_i)\}$ "--- серия (срок), денежность $k=\ln(K/F)$, IV, число минут со сделками. История $\mathcal{H}_{t-1}$ "--- всё известное к началу дня, включая вчерашнюю кривую $S_{t-1}(e,k)$.
+    Наблюдения дня $\mathcal{O}_t=\{(e_i,k_i,\sigma_i,n_i)\}$ "--- серия (срок), денежность $k=\ln(K/F)$, IV, число минут со сделками. История $\mathcal{H}_{t-1}$ "--- всё известное к началу дня, включая кривую $S_{t-1}$.
     \begin{block}{Восстановление}
         По видимым наблюдениям и истории построить поверхность $(\Ovis,\,\mathcal{H}_{t-1})\longmapsto\hatsig_t(e,k)$ с наименьшей ошибкой на множестве $\mathcal{D}$ скрытых наблюдений
         \[
@@ -88,12 +84,18 @@
         \]
         \vspace{-10pt}
     \end{block}
-    \begin{block}{Отсутствие статического арбитража}
-        <<Бабочка>>: цена колла выпукла и не возрастает по страйку. Календарное условие: при том же $k$ полная дисперсия $w=\sigma^2T$ не убывает по сроку.
-    \end{block}
-    \begin{block}{Прогноз}
-        По истории построить поверхность через $h$ торговых дней $\mathcal{H}_t\longmapsto\hatsig_{t+h|t}(e,k)$. Ошибка считается на наблюдениях дня $t+h$.
-    \end{block}
+    \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.495\textwidth}
+        \begin{block}{Отсутствие статического арбитража}
+            <<Бабочка>>: цена колла выпукла и не возрастает по страйку. Календарное условие: при том же $k$ полная дисперсия $w=\sigma^2T$ не убывает по сроку.
+        \end{block}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+        \begin{block}{Прогноз}
+            По истории построить поверхность через $h$ торговых дней $\mathcal{H}_t\longmapsto\hatsig_{t+h|t}(e,k)$. Ошибка считается на наблюдениях дня $t+h$.
+        \end{block}
+    \end{column}
+    \end{columns}
 \end{frame}
 
 \begin{frame}{Предлагаемый метод}
@@ -240,224 +242,5 @@
         \item Ограничения. Если сделки известны только по двум ближним сериям, точнее вчерашняя кривая. Редкие сделки с необычной ценой заметно меняют RMSE.
     \end{enumerate}
 \end{frame}
-
-\appendix
-
-\begin{frame}
-    \centering
-    \Large Дополнительные слайды
-\end{frame}
-
-\begin{frame}{Модель поправки}
-    \small
-    \[
-        \sigma_i=S_{t-1}(e_i,k_i)+\delta_t(x_i,e_i)+\varepsilon_i,\qquad \delta_t\sim\mathcal{GP}(0,K_\theta),\qquad \varepsilon_i\sim\mathcal{N}\Bigl(0,\ a^2+\frac{b^2}{n_i}\Bigr)
-    \]
-    \textbf{Ковариация} поправок в точках $(x,e)$ и $(x',e')$ состоит из трёх частей
-    \begin{align*}
-        K_\theta={}&\underbrace{g_0^2+g_1^2xx'+g_2^2(xx')^2}_{\text{общее движение всех серий}}
-        +\underbrace{e^{-|\ln T_e-\ln T_{e'}|/\ell_T}\bigl(t_0^2+t_1^2xx'+t_2^2(xx')^2\bigr)}_{\text{движение близких сроков}}\\
-        &+\underbrace{\mathbf{1}[e=e']\Bigl(t_s^2+t_{loc}^2\,e^{-(x-x')^2/2\ell_x^2}\Bigr)}_{\text{движение одной серии}}
-    \end{align*}
-    Слагаемые $1$, $xx'$ и $(xx')^2$ отвечают за уровень, наклон и кривизну улыбки.
-    \medskip
-
-    \textbf{Двенадцать параметров} $\theta$ оцениваются один раз по году обучения методом максимума правдоподобия
-    \[
-        \hat\theta=\argmin_\theta\sum_{d\in\mathcal{T}_{\mathrm{train}}}\Bigl[\mathbf{r}_d^\top(\mathbf{K}_{\theta,d}+\mathbf{S}_{\theta,d})^{-1}\mathbf{r}_d+\ln\det(\mathbf{K}_{\theta,d}+\mathbf{S}_{\theta,d})\Bigr].
-    \]
-\end{frame}
-
-\begin{frame}{Условия отсутствия статического арбитража}
-    \begin{columns}[T]
-    \begin{column}{0.49\textwidth}
-        \begin{block}{Внутри серии (условие <<бабочки>>)}
-            Цена $c(m)$ выпукла и не возрастает по страйку. В соседних узлах
-            \[
-                c_j\le(1-\lambda_j)\,c_{j-1}+\lambda_j\,c_{j+1},
-            \]
-            \[
-                \lambda_j=\frac{m_j-m_{j-1}}{m_{j+1}-m_{j-1}}.
-            \]
-        \end{block}
-    \end{column}
-    \begin{column}{0.49\textwidth}
-        \begin{block}{Между сериями (календарное условие)}
-            При одной денежности $k$ и $T_e<T_{e'}$
-            \[
-                c(e,k)\le c(e',k).
-            \]
-            Это равносильно неубыванию полной дисперсии
-            \[
-                w(e,k)\le w(e',k).
-            \]
-        \end{block}
-    \end{column}
-    \end{columns}
-    \bigskip
-    Оба условия линейны по ценам, поэтому записываются одной системой $\mathbf{A}\mathbf{c}\ge\mathbf{b}$.
-    \medskip
-
-    {\small Если условие <<бабочки>> нарушено, можно составить портфель с неотрицательной выплатой и отрицательной ценой. Для опционов на разные фьючерсы календарное условие принято как дополнительное предположение.}
-\end{frame}
-
-\begin{frame}{Коррекция цен}
-    \small
-    По оценке $S_{t-1}+\hat\delta_t$ в узлах сетки вычисляются цены $c^0_j$. Если $\mathbf{c}^0\notin\mathcal{C}$, решается задача линейного программирования
-    \[
-        \min_{\mathbf{c}}\ \sum_j\frac{|c_j-c_j^0|}{\nu_j\sqrt{v_j}}\qquad\text{при условиях}\qquad \mathbf{A}\mathbf{c}\ge\mathbf{b},\quad (1-m_j)^+\le c_j\le1.
-    \]
-    Здесь $\nu_j$ "--- вега, поэтому $|c_j-c_j^0|/\nu_j$ приближённо равно изменению IV. Чем меньше дисперсия $v_j$, тем дороже менять цену в этом узле. Между узлами цена интерполируется линейно, и условия сохраняются.
-    \medskip
-    \begin{columns}[T]
-    \begin{column}{0.52\textwidth}
-        \textbf{Проверка на Si, скрыто 70\,\% наблюдений}
-        \par\smallskip
-        {\footnotesize
-        \begin{tabular}{@{}lrr@{}}\toprule
-        & До коррекции & После\\\midrule
-        Дни с нарушениями & \E{Si/arb/any_days/sparse/gp}\,\% & \E{Si/arb/left_after/sparse/gp}\,\%\\
-        \quad <<бабочка>> & \E{Si/arb/butterfly_days/sparse/gp}\,\% & \E{Si/arb/left_after/sparse/gp}\,\%\\
-        \quad календарное условие & \E{Si/arb/calendar_days/sparse/gp}\,\% & \E{Si/arb/left_after/sparse/gp}\,\%\\
-        RMSE, п.п. & \E{Si/arb/rmse_before/sparse/gp} & \E{Si/arb/rmse_after/sparse/gp}\\\bottomrule
-        \end{tabular}\par}
-    \end{column}
-    \begin{column}{0.46\textwidth}
-        \textbf{Сетка}
-        \begin{itemize}
-            \item Все серии со сроком 3--180 дней, шаг по $k$ равен 0{,}005.
-            \item Допуск равен половине шага цены.
-            \item Внутри сетки лежат \E{Si/arb/zone_share/sparse/gp}\,\% скрытых точек. За её границами цены не корректируются.
-        \end{itemize}
-    \end{column}
-    \end{columns}
-\end{frame}
-
-\begin{frame}{Точность восстановления по видам пропусков}
-    \centering
-    RMSE на скрытых наблюдениях Si, п.п.
-    \par\medskip
-    {\footnotesize\setlength{\tabcolsep}{5pt}
-    \begin{tabular}{@{}lrrrll@{}}\toprule
-    & Предл. & Лучший & Вчера & \multicolumn{2}{c@{}}{RMSE предлагаемого метода минус RMSE}\\\cmidrule(l){5-6}
-    Сценарий & метод & классич. & $S_{t-1}$ & лучшего классического & вчерашней кривой\\\midrule
-    Скрыто 10\,\% & \textbf{\E{Si/rmse/gp_af/random/0.1}} & \E{Si/rmse/best_cb/random/0.1} & \E{Si/rmse/hist/random/0.1} & $-0{,}42$ $[-0{,}58;\,-0{,}33]$ & $-0{,}57$ $[-0{,}65;\,-0{,}50]$\\
-    Скрыто 90\,\% & \textbf{\E{Si/rmse/gp_af/random/0.9}} & \E{Si/rmse/best_cb/random/0.9} & \E{Si/rmse/hist/random/0.9} & $-0{,}65$ $[-0{,}74;\,-0{,}61]$ & $-0{,}11$ $[-0{,}22;\,-0{,}04]$\\
-    Скрыты крылья & \textbf{\E{Si/rmse/gp_af/wings}} & \E{Si/rmse/best_cb/wings} & \E{Si/rmse/hist/wings} & $-1{,}41$ $[-2{,}09;\,-0{,}99]$ & $-0{,}11$ $[-0{,}26;\,-0{,}04]$\\
-    Скрыта целая серия & \E{Si/rmse/gp_af/slice} & \E{Si/rmse/best_cb/slice} & \textbf{\E{Si/rmse/hist/slice}} & $-0{,}56$ $[-0{,}85;\,-0{,}41]$ & \phantom{$-$}$0{,}15$ $[0{,}04;\,0{,}26]$\\
-    Видны две ближние серии & \E{Si/rmse/gp_af/far} & \E{Si/rmse/best_cb/far} & \textbf{\E{Si/rmse/hist/far}} & $-1{,}94$ $[-3{,}56;\,-0{,}56]$ & \phantom{$-$}$0{,}55$ $[0{,}22;\,1{,}08]$\\
-    Видны 5 контрактов & \E{Si/rmse/gp_af/topn/5} & \E{Si/rmse/best_cb/topn/5} & \textbf{\E{Si/rmse/hist/topn/5}} & $-1{,}18$ $[-1{,}58;\,-0{,}89]$ & \phantom{$-$}$0{,}05$ $[0{,}00;\,0{,}12]$\\\bottomrule
-    \end{tabular}\par}
-    \medskip
-    \raggedright\small
-    Отрицательная разность означает, что предлагаемый метод точнее. В скобках 95\,\%-й интервал.
-    \medskip
-
-    Если скрыта целая серия или видны только две ближние, точнее вчерашняя кривая. Ошибку здесь увеличивают и перенос поправки с других сроков, и коррекция цен.
-\end{frame}
-
-\begin{frame}{Вклад частей модели}
-    \centering
-    RMSE на Si до коррекции цен, п.п.
-    \par\medskip
-    {\footnotesize\setlength{\tabcolsep}{4pt}
-    \begin{tabular}{@{}lrrrrrr@{}}\toprule
-    & Предл. & Без вчер. & Без связей & Постоян. & Без лок. & Простая\\
-    Сценарий & метод & кривой & серий & шум & части & поправка\\\midrule
-    \tablerows{exp_tab_ablation_Si.tex}
-    \bottomrule
-    \end{tabular}\par}
-    \medskip
-    \raggedright\small
-    При 10\,\% пропусков модель без вчерашней кривой немного точнее, при 90\,\% её ошибка выше. Если видны только две ближние серии, лучше не переносить поправку между сериями.
-\end{frame}
-
-\begin{frame}{Сравнение с нейросетью}
-    \begin{columns}[T]
-    \begin{column}{0.47\textwidth}
-        \textbf{Нейросеть}
-        \begin{itemize}
-            \item Три сети с механизмом внимания, около 90 тысяч параметров в каждой. Оценки усредняются.
-            \item При обучении наблюдения скрывались по тем же пяти схемам.
-            \item Начальная кривая и видимые точки те же, что у гауссовского процесса.
-        \end{itemize}
-    \end{column}
-    \begin{column}{0.51\textwidth}
-        \textbf{RMSE на Si до коррекции цен, п.п.}
-        \par\smallskip
-        {\small\setlength{\tabcolsep}{4pt}
-        \begin{tabular}{@{}lrr@{}}\toprule
-        Сценарий & Гаусс. процесс & Нейросеть\\\midrule
-        Скрыто 10\,\% & \textbf{\E{Si/rmse/gp/random/0.1}} & \E{Si/rmse/np/random/0.1}\\
-        Скрыто 90\,\% & \E{Si/rmse/gp/random/0.9} & \textbf{\E{Si/rmse/np/random/0.9}}\\
-        Скрыты крылья & \E{Si/rmse/gp/wings} & \textbf{\E{Si/rmse/np/wings}}\\
-        Скрыта серия & \E{Si/rmse/gp/slice} & \textbf{\E{Si/rmse/np/slice}}\\
-        Две ближние серии & \textbf{\E{Si/rmse/gp/far}} & \E{Si/rmse/np/far}\\\bottomrule
-        \end{tabular}\par}
-    \end{column}
-    \end{columns}
-    \bigskip
-    У гауссовского процесса 12 параметров вместо 90 тысяч. Он даёт и дисперсию оценки, которая нужна в коррекции цен.
-\end{frame}
-
-\begin{frame}{Влияние давности кривой}
-    \begin{columns}
-    \begin{column}{0.4\textwidth}
-        \small
-        Скрыто 90\,\% наблюдений Si, RMSE до коррекции цен, п.п.
-        \par\smallskip
-        {\footnotesize\setlength{\tabcolsep}{3.5pt}
-        \begin{tabular}{@{}lrr@{}}\toprule
-        Давность, дней & Кривая & С поправкой\\\midrule
-        1 & \E{Si/lag/hist/0.9/1} & \E{Si/lag/gp/0.9/1}\\
-        2 & \E{Si/lag/hist/0.9/2} & \E{Si/lag/gp/0.9/2}\\
-        20 & \E{Si/lag/hist/0.9/20} & \E{Si/lag/gp/0.9/20}\\\bottomrule
-        \end{tabular}\par}
-        \medskip
-        Гауссовский процесс без кривой даёт \E{Si/lag/gp_cb/0.9/1}~п.п. Вчерашняя кривая снижает эту ошибку. С кривой двухдневной давности ошибка уже выше, чем без неё.
-    \end{column}
-    \begin{column}{0.6\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{exp_lags_Si}
-    \end{column}
-    \end{columns}
-\end{frame}
-
-\begin{frame}{Влияние одной сделки}
-    \small
-    23.01.2026 по опциону Si со страйком 85\,000 и экспирацией 05.02.2026 прошла сделка с IV 241{,}7\,\% при расчётной IV 23{,}6\,\%. На неё пришлось 51{,}5\,\% суммы квадратов ошибок вчерашней кривой за год.
-    \medskip
-
-    \centering
-    {\footnotesize
-    \begin{tabular}{r rrrr rrrr}
-    \toprule
-    & \multicolumn{4}{c}{Все наблюдения} & \multicolumn{4}{c}{Отклонение от $S_t$ до 5 п.п.}\\\cmidrule(lr){2-5}\cmidrule(lr){6-9}
-    Скрыто, \% & RMSE & $\Delta$ & MAE & $\Delta$ & RMSE & $\Delta$ & MAE & $\Delta$\\
-    \midrule
-    \tablerows{exp_tab_sensitivity_Si.tex}
-    \bottomrule
-    \end{tabular}\par}
-    \medskip
-    \raggedright
-    $\Delta$ "--- разность ошибок предлагаемого метода и SSVI, п.п. Справа наблюдения с большим отклонением исключены только при подсчёте ошибок, сами оценки те же. Метод точнее SSVI в обоих случаях.
-\end{frame}
-
-\begin{frame}{Как получены наблюдения}
-    \begin{itemize}
-        \item Источник "--- дневные итоги и минутные свечи опционов и фьючерсов из ISS Московской биржи.
-        \medskip
-        \item Цены опциона и фьючерса сопоставляются за одну и ту же минуту. По каждой минуте из формулы Блэка находится IV, затем она усредняется за день с весами по объёму.
-        \medskip
-        \item При $K\ge F$ берётся колл, при $K<F$ "--- пут.
-        \medskip
-        \item Оставлены сроки 3--180 дней, $|x|\le0{,}6$ и дни хотя бы с четырьмя наблюдениями.
-        \medskip
-        \item Минута пропускается, если округление цены на половину шага меняет IV на 1~п.п. и более.
-        \medskip
-        \item Расчётная кривая того же дня $S_t$ в отборе наблюдений и в оценке не участвует.
-    \end{itemize}
-\end{frame}
-
 
 \end{document}
